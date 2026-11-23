@@ -292,9 +292,15 @@ async def _do_orchestrate(
         if tool_results:
             if result_policy == "tool-first" and has_authoritative_result:
                 authoritative_results = [r for r in tool_results if r["isAuthoritative"]]
+                seen_results: set[str] = set()
+                outputs: list[str] = []
                 for tr in authoritative_results:
-                    formatted = _format_tool_result_for_text(tr["result"], tr["toolName"])
-                    lifecycle.write_chunk(create_text_chunk(formatted))
+                    if tr["result"] in seen_results:
+                        continue
+                    seen_results.add(tr["result"])
+                    outputs.append(_format_tool_result_for_text(tr["result"], tr["toolName"]))
+                if outputs:
+                    lifecycle.write_chunk(create_text_chunk("\n\n".join(outputs)))
             else:
                 await _generate_summary_answer(session, current_messages, lifecycle, output_policy)
         else:
@@ -385,12 +391,31 @@ async def _generate_summary_answer(
         lifecycle.write_chunk(create_text_chunk(content))
 
 
+def _format_weather_result(parsed: dict[str, Any]) -> str:
+    parts: list[str] = []
+    if parsed.get("weather"):
+        parts.append(str(parsed["weather"]))
+    temp = f"气温 {parsed.get('temperature')}°C"
+    if parsed.get("feelsLike") not in (None, "", "未知"):
+        temp += f"（体感 {parsed['feelsLike']}°C）"
+    parts.append(temp)
+    if parsed.get("temperatureMin") not in (None, "", "未知") and parsed.get("temperatureMax") not in (None, "", "未知"):
+        parts.append(f"今日 {parsed['temperatureMin']}~{parsed['temperatureMax']}°C")
+    if parsed.get("humidity") not in (None, "", "未知"):
+        parts.append(f"湿度 {parsed['humidity']}%")
+    if parsed.get("windSpeed") not in (None, "", "未知"):
+        parts.append(f"风速 {parsed['windSpeed']}km/h")
+    return f"📍 {parsed.get('city', '未知城市')}：" + "，".join(parts)
+
+
 def _format_tool_result_for_text(tool_result: str, tool_name: str) -> str:
     """格式化工具结果为文本"""
     try:
         parsed = json.loads(tool_result)
         if parsed.get("message"):
             return parsed["message"]
+        if parsed.get("city") is not None and parsed.get("temperature") is not None:
+            return _format_weather_result(parsed)
         if parsed.get("result") is not None:
             if parsed.get("fromName") and parsed.get("toName"):
                 return f"{parsed['value']} {parsed['fromName']} = {parsed['result']} {parsed['toName']}"

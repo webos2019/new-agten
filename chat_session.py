@@ -82,7 +82,16 @@ class ChatSession:
             if role == "system":
                 result.append({"role": "system", "content": content})
             elif role == "assistant":
-                result.append({"role": "assistant", "content": content})
+                assistant_msg: dict[str, Any] = {"role": "assistant", "content": content}
+                if msg.get("tool_calls"):
+                    assistant_msg["tool_calls"] = msg["tool_calls"]
+                result.append(assistant_msg)
+            elif role == "tool":
+                result.append({
+                    "role": "tool",
+                    "tool_call_id": msg.get("tool_call_id", ""),
+                    "content": content,
+                })
             else:
                 result.append({"role": "user", "content": content})
 

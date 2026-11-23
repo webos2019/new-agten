@@ -217,6 +217,8 @@ class KnowledgeBaseStore:
     def _get_docs_namespace(self, namespace: str) -> dict[str, KnowledgeDocument]:
         if namespace not in self._docs:
             self._docs[namespace] = {}
+            # 文档元数据同样惰性从 SQLite 恢复 (与 chunks 一致, 幂等)
+            self._load_namespace_from_db(namespace)
         return self._docs[namespace]
 
     def _load_namespace_from_db(self, namespace: str) -> None:

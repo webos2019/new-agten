@@ -30,6 +30,16 @@
     </script>
 </head>
 <body>
+    <script>
+        // 首屏前应用保存的主题, 避免夜间模式用户看到浅色闪烁
+        // theme: 'auto'(默认, 18:00-6:00 夜间) | 'light' | 'dark'
+        try {
+            var t = localStorage.getItem('theme') || 'auto'
+            var h = new Date().getHours()
+            var dark = t === 'dark' || (t !== 'light' && (h >= 18 || h < 6))
+            if (dark) document.documentElement.classList.add('dark')
+        } catch (e) { /* ignore */ }
+    </script>
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
 </body>

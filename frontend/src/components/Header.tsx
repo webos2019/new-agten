@@ -18,7 +18,58 @@ const VIEW_TABS: { id: View; label: string; hint: string }[] = [
     { id: 'voice', label: '语音', hint: '实时语音识别 + TTS 合成' },
 ]
 
+type ThemePref = 'auto' | 'light' | 'dark'
+
+/* 夜间时段: 18:00 ~ 次日 6:00 */
+const NIGHT_START_HOUR = 18
+const NIGHT_END_HOUR = 6
+
+const isNightNow = (): boolean => {
+    const h = new Date().getHours()
+    return h >= NIGHT_START_HOUR || h < NIGHT_END_HOUR
+}
+
+const getStoredPref = (): ThemePref => {
+    try {
+        const v = localStorage.getItem('theme')
+        return v === 'light' || v === 'dark' ? v : 'auto'
+    } catch { return 'auto' }
+}
+
+const applyTheme = (pref: ThemePref): void => {
+    const dark = pref === 'dark' || (pref === 'auto' && isNightNow())
+    document.documentElement.classList.toggle('dark', dark)
+}
+
+const THEME_ORDER: ThemePref[] = ['auto', 'light', 'dark']
+
 const Header: React.FC<Props> = ({ mode, onSetMode, hasMessages, onRegenerate, view, onSetView }) => {
+    const [pref, setPref] = React.useState<ThemePref>(getStoredPref)
+
+    /* 挂载与偏好变化时应用主题 */
+    React.useEffect(() => {
+        applyTheme(pref)
+    }, [pref])
+
+    /* 自动模式: 每分钟重算, 跨越 18/6 点边界时自动切换 */
+    React.useEffect(() => {
+        if (pref !== 'auto') return
+        const timer = setInterval(() => applyTheme('auto'), 60_000)
+        return () => clearInterval(timer)
+    }, [pref])
+
+    const cycleTheme = () => {
+        const next = THEME_ORDER[(THEME_ORDER.indexOf(pref) + 1) % THEME_ORDER.length]
+        setPref(next)
+        try { localStorage.setItem('theme', next) } catch { /* ignore */ }
+    }
+
+    const themeTitle = pref === 'auto'
+        ? `自动跟随时间（${NIGHT_START_HOUR}:00-${NIGHT_END_HOUR}:00 夜间），点击切换`
+        : pref === 'light'
+        ? '日间模式（固定），点击切换'
+        : '夜间模式（固定），点击切换'
+
     const subtitle = view === 'kb'
         ? '知识库 · 文档上传与管理'
         : view === 'kbqa'
@@ -65,6 +116,22 @@ const Header: React.FC<Props> = ({ mode, onSetMode, hasMessages, onRegenerate, v
                         重新生成
                     </button>
                 )}
+                <button
+                    className="action-btn theme-btn flex items-center gap-1 rounded-md px-2.5 py-1.5 text-xs"
+                    onClick={cycleTheme}
+                    title={themeTitle}
+                >
+                    {pref === 'auto' && (
+                        <svg className="h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z" /></svg>
+                    )}
+                    {pref === 'light' && (
+                        <svg className="h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 3v1m0 16v1m9-9h-1M4 12H3m15.364 6.364l-.707-.707M6.343 6.343l-.707-.707m12.728 0l-.707.707M6.343 17.657l-.707.707M16 12a4 4 0 11-8 0 4 4 0 018 0z" /></svg>
+                    )}
+                    {pref === 'dark' && (
+                        <svg className="h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M20.354 15.354A9 9 0 018.646 3.646 9.003 9.003 0 0012 21a9.003 9.003 0 008.354-5.646z" /></svg>
+                    )}
+                    <span className="hidden sm:inline">{pref === 'auto' ? '自动' : pref === 'light' ? '日间' : '夜间'}</span>
+                </button>
             </div>
         </header>
     )

@@ -435,6 +435,231 @@ async def kb_ask(request: Request):
     question = body.get("question", "")
     if not session_id:
         return JSONResponse({"error": "sessionId 必填"}, status_code=400)
+    # 清洗: 去掉私用区字符 (输入法组合残留, 如 U+E000) 与不可见控制符, 避免污染检索分词
+    question = re.sub(
+        r"[\ue000-\uf8ff\u200b-\u200f\ufeff\x00-\x08\x0b\x0c\x0e-\x1f]", "", question or ""
+    ).strip()
+    if not question:
+        return JSONResponse({"error": "question 必填"}, status_code=400)
+
+    try:
+        top_k = int(body.get("topK", 5))
+    except Exception:
+        top_k = 5
+    top_k = max(1, min(top_k, 20))
+
+    # 当前会话知识库为空时, 自动把其他会话的文档导入进来
+    # (localStorage 清空/换浏览器会生成新 sessionId, 否则新会话提问全部拒答)
+    namespace = get_kb_namespace(session_id)
+    stats = kb_store.get_stats(namespace)
+    if stats["chunks"] == 0:
+        adopted, _skipped = await _adopt_foreign_docs(namespace)
+        if adopted:
+            print(
+                f"[kb-ask] 当前会话知识库为空, 已自动导入 {adopted} 个其他会话文档 "
+                f"(namespace={namespace[:24]}...)"
+            )
+
+    try:
+        from kb_qa import answer_from_kb
+        result = await answer_from_kb(session_id, question, top_k=top_k)
+        print(
+            f"[kb-ask] sess={session_id[:20]} q={question[:40]!r} "
+            f"gate={result.gate} grounded={result.grounded} "
+            f"elapsed={result.elapsed_ms:.0f}ms (ret={result.retrieval_ms:.0f} llm={result.llm_ms:.0f})"
+        )
+        return result.to_api()
+    except Exception as e:
+        return JSONResponse({"error": f"问答失败: {e}"}, status_code=500)
+
+
+# ─── LangChain + Chroma 备用 RAG 框架 ─────────────────────────
+
+
+def _lc_guard() -> JSONResponse | None:
+    """LangChain 未安装时返回明确错误, 而非让请求 500。"""
+    try:
+        import lc_rag
+    except Exception as e:
+        return JSONResponse(
+            {"error": f"备用 RAG 框架加载失败: {e}"}, status_code=503
+        )
+    if not lc_rag.LC_AVAILABLE:
+        return JSONResponse({"error": lc_rag._lc_unavailable()["error"]}, status_code=503)
+    return None
+
+
+async def _adopt_foreign_docs(target_ns: str) -> tuple[int, int]:
+    """把其他会话知识库里的文档导入 target_ns (跨 namespace 复制, 按来源去重)
+
+    供 /adopt 端点与 /ask 的空库自动导入共用。返回 (adopted, skipped)。
+    """
+    # 目标 namespace 已有文档 (按 source_path / title 去重)
+    existing_docs = kb_store.list_documents(target_ns)
+    existing_paths = {d.source_path for d in existing_docs if d.source_path}
+    existing_titles = {d.title for d in existing_docs}
+
+    # 全库扫描, 跳过目标 namespace 自身与测试用 namespace
+    all_docs = kb_store.list_all_documents()
+    adopted = 0
+    skipped = 0
+    for ns, doc in all_docs:
+        if ns == target_ns:
+            continue
+        if "smoke" in ns.lower() or "test" in ns.lower():
+            continue
+        if doc.source_path and doc.source_path in existing_paths:
+            skipped += 1
+            continue
+        if not doc.source_path and doc.title in existing_titles:
+            skipped += 1
+            continue
+        chunks = kb_store.get_document_chunks(ns, doc.doc_id)
+        text = "\n\n".join((c.text or "") for c in chunks)
+        if not text.strip():
+            continue
+        try:
+            await kb_store.add_document(
+                namespace=target_ns,
+                title=doc.title,
+                source_type=doc.source_type,
+                text=text,
+                source_path=doc.source_path,
+            )
+        except Exception as e:
+            print(f"[knowledge-base] 跨会话导入失败 {doc.doc_id}: {e}")
+            continue
+        adopted += 1
+        if doc.source_path:
+            existing_paths.add(doc.source_path)
+        else:
+            existing_titles.add(doc.title)
+
+    print(
+        f"[knowledge-base] 跨会话导入完成: 新增 {adopted} 个, 去重跳过 {skipped} 个 "
+        f"(目标 namespace={target_ns[:24]}...)"
+    )
+    return adopted, skipped
+
+
+@router.post("/adopt")
+async def kb_adopt(request: Request):
+    """把其他会话知识库里的文档导入当前会话 (跨 namespace 复制, 按来源去重)
+
+    解决: 文档上传在会话 A、问答在会话 B 时, B 的知识库为空导致全部拒答。
+    请求体: {"sessionId": "sess_xxx"}
+    """
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"error": "请求解析失败"}, status_code=400)
+
+    session_id = body.get("sessionId", "")
+    if not session_id:
+        return JSONResponse({"error": "sessionId 必填"}, status_code=400)
+
+    adopted, skipped = await _adopt_foreign_docs(get_kb_namespace(session_id))
+    return {"ok": True, "adopted": adopted, "skipped": skipped}
+
+
+@router.post("/lc/ingest")
+async def kb_lc_ingest(request: Request):
+    """LangChain 备用框架文档入库
+
+    请求体: {"sessionId": "sess_xxx", "title": "...", "text": "..."} 或 {"url": "..."}
+    """
+    guard = _lc_guard()
+    if guard is not None:
+        return guard
+
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"error": "请求解析失败"}, status_code=400)
+
+    session_id = body.get("sessionId", "")
+    if not session_id:
+        return JSONResponse({"error": "sessionId 必填"}, status_code=400)
+    title = body.get("title", "未命名文档")
+
+    if body.get("text"):
+        text = body["text"]
+        source_type = "text"
+    elif body.get("url"):
+        url = body["url"]
+        source_type = "url"
+        try:
+            text = await _fetch_url_text(url)
+        except Exception as e:
+            return JSONResponse({"error": f"URL 抓取失败: {e}"}, status_code=500)
+        if url.lower().endswith(".pdf"):
+            source_type = "pdf"
+    else:
+        return JSONResponse({"error": "需要提供 text 或 url"}, status_code=400)
+
+    if not text or not text.strip():
+        return JSONResponse({"error": "文档内容为空"}, status_code=400)
+    if len(text) > 100000:
+        text = text[:100000]
+
+    import asyncio
+
+    import lc_rag
+
+    namespace = get_kb_namespace(session_id)
+    try:
+        info = await asyncio.to_thread(
+            lc_rag.ingest, namespace, title, text, source_type
+        )
+        return {"ok": True, **info}
+    except Exception as e:
+        return JSONResponse({"error": f"入库失败: {e}"}, status_code=500)
+
+
+@router.post("/lc/import")
+async def kb_lc_import(request: Request):
+    """从主框架导入该 session 的全部已有文档到 LangChain 备用索引 (一键激活)"""
+    guard = _lc_guard()
+    if guard is not None:
+        return guard
+
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"error": "请求解析失败"}, status_code=400)
+
+    session_id = body.get("sessionId", "")
+    if not session_id:
+        return JSONResponse({"error": "sessionId 必填"}, status_code=400)
+
+    import asyncio
+
+    import lc_rag
+
+    namespace = get_kb_namespace(session_id)
+    try:
+        result = await asyncio.to_thread(lc_rag.import_from_primary, namespace)
+        return {"ok": True, **result}
+    except Exception as e:
+        return JSONResponse({"error": f"导入失败: {e}"}, status_code=500)
+
+
+@router.post("/lc/ask")
+async def kb_lc_ask(request: Request):
+    """LangChain 备用框架受控问答 — 与主框架 /ask 相同的拒答语义"""
+    guard = _lc_guard()
+    if guard is not None:
+        return guard
+
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"error": "请求解析失败"}, status_code=400)
+
+    session_id = body.get("sessionId", "")
+    question = body.get("question", "")
+    if not session_id:
+        return JSONResponse({"error": "sessionId 必填"}, status_code=400)
     if not question or not question.strip():
         return JSONResponse({"error": "question 必填"}, status_code=400)
 
@@ -444,9 +669,125 @@ async def kb_ask(request: Request):
         top_k = 5
     top_k = max(1, min(top_k, 20))
 
+    import asyncio
+
+    import lc_rag
+
+    namespace = get_kb_namespace(session_id)
     try:
-        from kb_qa import answer_from_kb
-        result = await answer_from_kb(session_id, question, top_k=top_k)
-        return result.to_api()
+        # LC 索引为空时自动从主框架导入当前会话文档 (与 /ask 空库自动导入行为对齐,
+        # 免去用户手动点"同步文档到 LangChain")
+        st = await asyncio.to_thread(lc_rag.status, namespace)
+        if st.get("chunks", 0) == 0:
+            info = await asyncio.to_thread(lc_rag.import_from_primary, namespace)
+            if info.get("chunks", 0) > 0:
+                print(
+                    f"[lc-ask] LC 索引为空, 已自动从主框架导入 "
+                    f"{info.get('importedDocs', 0)} 个文档 ({info.get('chunks', 0)} 块)"
+                )
+        result = await asyncio.to_thread(lc_rag.ask, namespace, question, top_k)
+        print(
+            f"[lc-ask] sess={session_id[:20]} q={question[:40]!r} "
+            f"gate={result.get('gate')} grounded={result.get('grounded')} "
+            f"elapsed={result.get('elapsedMs')}ms"
+        )
+        return result
     except Exception as e:
         return JSONResponse({"error": f"问答失败: {e}"}, status_code=500)
+
+
+@router.get("/lc/status")
+async def kb_lc_status(session_id: str = ""):
+    """LangChain 备用框架索引状态"""
+    guard = _lc_guard()
+    if guard is not None:
+        return guard
+
+    import asyncio
+
+    import lc_rag
+
+    if not session_id:
+        return JSONResponse({"error": "session_id 必填"}, status_code=400)
+    namespace = get_kb_namespace(session_id)
+    try:
+        return await asyncio.to_thread(lc_rag.status, namespace)
+    except Exception as e:
+        return JSONResponse({"error": f"状态查询失败: {e}"}, status_code=500)
+
+
+@router.post("/compare")
+async def kb_compare(request: Request):
+    """双引擎性能对比 — 同一问题并发跑标准框架 + LangChain 备用框架
+
+    请求体: {"sessionId": "sess_xxx", "question": "...", "topK": 5}
+    响应: {
+      "question": "...",
+      "primary": {...主框架结果 (含 elapsedMs/retrievalMs/llmMs)},
+      "langchain": {...LC 结果 (含 elapsedMs/retrievalMs/llmMs)},
+      "faster": "primary" | "langchain" | "tie"
+    }
+    """
+    guard = _lc_guard()
+    if guard is not None:
+        return guard
+
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"error": "请求解析失败"}, status_code=400)
+
+    session_id = body.get("sessionId", "")
+    question = body.get("question", "")
+    if not session_id:
+        return JSONResponse({"error": "sessionId 必填"}, status_code=400)
+    if not question or not question.strip():
+        return JSONResponse({"error": "question 必填"}, status_code=400)
+
+    try:
+        top_k = int(body.get("topK", 5))
+    except Exception:
+        top_k = 5
+    top_k = max(1, min(top_k, 20))
+
+    import asyncio
+
+    import lc_rag
+    from kb_qa import answer_from_kb
+
+    namespace = get_kb_namespace(session_id)
+
+    async def _run_primary() -> dict:
+        try:
+            result = await answer_from_kb(session_id, question, top_k=top_k)
+            return result.to_api()
+        except Exception as e:
+            return {"error": f"主框架问答失败: {e}"}
+
+    async def _run_langchain() -> dict:
+        try:
+            return await asyncio.to_thread(lc_rag.ask, namespace, question, top_k)
+        except Exception as e:
+            return {"error": f"LangChain 问答失败: {e}"}
+
+    try:
+        primary_api, lc_api = await asyncio.gather(
+            _run_primary(), _run_langchain()
+        )
+    except Exception as e:
+        return JSONResponse({"error": f"对比执行失败: {e}"}, status_code=500)
+
+    p_ms = primary_api.get("elapsedMs")
+    l_ms = lc_api.get("elapsedMs")
+    if isinstance(p_ms, (int, float)) and isinstance(l_ms, (int, float)):
+        diff = p_ms - l_ms
+        faster = "primary" if diff < -20 else ("langchain" if diff > 20 else "tie")
+    else:
+        faster = ""
+
+    return {
+        "question": question,
+        "primary": primary_api,
+        "langchain": lc_api,
+        "faster": faster,
+    }

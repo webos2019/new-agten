@@ -133,6 +133,23 @@ async def kb_upload(request: Request):
     if body.get("text"):
         text = body["text"]
         source_type = "text"
+    elif body.get("fileBase64"):
+        # 浏览器真实加载本地文件 (FileReader → base64), 不依赖服务器本地路径
+        import base64
+
+        file_name = body.get("fileName", "upload.txt")
+        raw_b64 = body["fileBase64"]
+        if "," in raw_b64:
+            raw_b64 = raw_b64.split(",", 1)[1]
+        try:
+            data = base64.b64decode(raw_b64)
+        except Exception as e:
+            return JSONResponse({"error": f"文件内容解码失败: {e}"}, status_code=400)
+        try:
+            text, source_type, _pages = _kb_extract_text_from_bytes(file_name, data)
+        except Exception as e:
+            return JSONResponse({"error": f"文件解析失败: {e}"}, status_code=500)
+        source_path = file_name
     elif body.get("filePath"):
         file_path = body["filePath"]
         source_path = file_path
@@ -414,16 +431,23 @@ async def kb_ask(request: Request):
     """知识库受控问答 — 只答知识库里有的, 没有就明确说不存在
 
     请求体:
-      {"sessionId": "sess_xxx", "question": "...", "topK": 5}
+      {"sessionId": "sess_xxx", "question": "...", "topK": 5, "mode": "kb" | "auto"}
+
+    mode:
+      kb   (默认) 纯知识库受控问答, 拒答即拒答
+      auto 查询路由: 知识库优先, 四层门控拒答后自动转向 Web 搜索兜底
+           (C-RAG 思想: 评估→改写/换源; Web 结果带 source="web" 标识, 不伪装成知识库)
 
     响应:
       {
         "answer": "...",
         "grounded": true/false,   # false = 拒答
+        "source": "kb" | "web",   # 答案来源
         "reason": "判定说明",
-        "gate": "G1/G2/G3/G4/PASS",
+        "gate": "G1/G2/G3/G4/PASS/WEB",
         "topScore": 0.42,
-        "citations": [{index, docId, docTitle, chunkIndex, text, score}]
+        "citations": [{index, docId, docTitle, chunkIndex, text, score}],
+        "sources": [...]          # source=web 时: 网络来源 [{index, title, url, snippet, excerpt}]
       }
     """
     try:
@@ -448,6 +472,10 @@ async def kb_ask(request: Request):
         top_k = 5
     top_k = max(1, min(top_k, 20))
 
+    mode = str(body.get("mode") or "kb").strip().lower()
+    if mode not in ("kb", "auto"):
+        mode = "kb"
+
     # 当前会话知识库为空时, 自动把其他会话的文档导入进来
     # (localStorage 清空/换浏览器会生成新 sessionId, 否则新会话提问全部拒答)
     namespace = get_kb_namespace(session_id)
@@ -464,13 +492,59 @@ async def kb_ask(request: Request):
         from kb_qa import answer_from_kb
         result = await answer_from_kb(session_id, question, top_k=top_k)
         print(
-            f"[kb-ask] sess={session_id[:20]} q={question[:40]!r} "
+            f"[kb-ask] sess={session_id[:20]} q={question[:40]!r} mode={mode} "
             f"gate={result.gate} grounded={result.grounded} "
-            f"elapsed={result.elapsed_ms:.0f}ms (ret={result.retrieval_ms:.0f} llm={result.llm_ms:.0f})"
+            f"variants={len(result.query_variants)} "
+            f"elapsed={result.elapsed_ms:.0f}ms "
+            f"(exp={result.expand_ms:.0f} ret={result.retrieval_ms:.0f} llm={result.llm_ms:.0f})"
         )
+
+        # ── 查询路由: auto 模式下门控拒答 → Web 搜索兜底 ──
+        if mode == "auto" and not result.grounded:
+            return await _web_fallback_or_refuse(question, result)
+
         return result.to_api()
     except Exception as e:
         return JSONResponse({"error": f"问答失败: {e}"}, status_code=500)
+
+
+async def _web_fallback_or_refuse(question: str, kb_result) -> Any:
+    """auto 模式拒答后的 Web 兜底; 兜底失败则保留知识库拒答 (不把失败当"网上也没有")。"""
+    from web_fallback import WEB_FALLBACK_ENABLED, answer_from_web
+
+    if not WEB_FALLBACK_ENABLED:
+        api = kb_result.to_api()
+        api["webFallback"] = {"tried": False, "enabled": False}
+        return api
+
+    # 搜索候选: 关键词短语变体优先 (自然语言长句直接搜索命中率低), 原始问题兜底
+    search_queries = [*reversed(kb_result.query_variants), question]
+    web = await answer_from_web(question, search_queries=search_queries)
+    if web.grounded:
+        print(
+            f"[kb-ask] web-fallback q={question[:40]!r} kbGate={kb_result.gate} → WEB "
+            f"sources={len(web.sources)} elapsed={web.elapsed_ms:.0f}ms "
+            f"(search={web.search_ms:.0f} fetch={web.fetch_ms:.0f} llm={web.llm_ms:.0f})"
+        )
+        api = web.to_api()
+        api["source"] = "web"
+        api["kbGate"] = kb_result.gate
+        api["kbReason"] = kb_result.reason
+        api["kbTopScore"] = round(kb_result.top_score, 4)
+        api["elapsedMs"] = round(kb_result.elapsed_ms + web.elapsed_ms)
+        return api
+
+    # Web 兜底失败: 保留知识库拒答, 附带失败信息
+    print(
+        f"[kb-ask] web-fallback q={question[:40]!r} 失败: {web.error or web.reason}"
+    )
+    api = kb_result.to_api()
+    api["webFallback"] = {
+        "tried": True,
+        "error": web.error,
+        "reason": web.reason,
+    }
+    return api
 
 
 # ─── LangChain + Chroma 备用 RAG 框架 ─────────────────────────

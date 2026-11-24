@@ -6,13 +6,14 @@ import React, { useState, useEffect, useRef, useCallback } from 'react'
  * 与 KnowledgeBase.tsx 里的简易问答卡片不同, 这里是一套完整的对话界面:
  * 多轮消息流、逐条答案带门控标识与引用溯源、会话内历史、一键清空。
  *
- * 支持三种引擎模式:
+ * 支持四种模式:
  *   - 标准框架   POST /api/kb/ask       (混合检索 + 四层门控)
  *   - LangChain  POST /api/kb/lc/ask    (LangChain + Chroma 备用链路)
  *   - 双引擎对比  POST /api/kb/compare   (同一问题并发跑两条链路, 展示性能对比)
+ *   - 智能路由   POST /api/kb/ask mode=auto (知识库优先; 门控拒答自动转 Web 搜索兜底, C-RAG)
  */
 
-type EngineMode = 'primary' | 'langchain' | 'compare'
+type EngineMode = 'primary' | 'langchain' | 'compare' | 'auto'
 
 interface KBDoc {
     docId: string
@@ -31,6 +32,21 @@ interface Citation {
     score: number
 }
 
+interface WebSource {
+    index: number
+    title: string
+    url: string
+    snippet: string
+    excerpt: string
+}
+
+interface WebFallback {
+    tried: boolean
+    enabled?: boolean
+    error?: string
+    reason?: string
+}
+
 interface QAResponse {
     answer: string
     grounded: boolean
@@ -38,6 +54,12 @@ interface QAResponse {
     gate: string
     topScore: number
     citations: Citation[]
+    source?: 'kb' | 'web'
+    sources?: WebSource[]
+    kbGate?: string
+    kbReason?: string
+    kbTopScore?: number
+    webFallback?: WebFallback
     elapsedMs?: number
     retrievalMs?: number
     llmMs?: number
@@ -85,12 +107,15 @@ const GATE_LABEL: Record<string, string> = {
     G3: '证据不足以回答',
     G4: '答案缺少出处',
     PASS: '有依据',
+    WEB: '来自网络检索',
+    'WEB-FAIL': '网络检索未果',
 }
 
 const ENGINE_OPTIONS: { key: EngineMode; label: string }[] = [
     { key: 'primary', label: '标准框架' },
     { key: 'langchain', label: 'LangChain' },
     { key: 'compare', label: '双引擎对比' },
+    { key: 'auto', label: '智能路由' },
 ]
 
 const SUGGESTIONS = [
@@ -163,7 +188,7 @@ const KbQA: React.FC<Props> = ({ sessionId }) => {
     }, [loadOverview])
 
     useEffect(() => {
-        if (mode !== 'primary') loadLcStatus()
+        if (mode === 'langchain' || mode === 'compare') loadLcStatus()
     }, [mode, loadLcStatus])
 
     // 新消息滚到底
@@ -209,10 +234,14 @@ const KbQA: React.FC<Props> = ({ sessionId }) => {
                         : t
                 ))
             } else {
+                // primary / auto 都走 /api/kb/ask; auto 附带 mode 让服务端做 KB→Web 路由
                 const resp = await fetch('/api/kb/ask', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ sessionId, question: q }),
+                    body: JSON.stringify({
+                        sessionId, question: q,
+                        ...(mode === 'auto' ? { mode: 'auto' as const } : {}),
+                    }),
                 })
                 const data = await resp.json()
                 setTurns(prev => prev.map(t =>
@@ -335,7 +364,7 @@ const KbQA: React.FC<Props> = ({ sessionId }) => {
                         </button>
                     ))}
                 </div>
-                {mode !== 'primary' && (
+                {(mode === 'langchain' || mode === 'compare') && (
                     <div className="kbqa-engine-actions">
                         {syncMsg && <span className="kbqa-sync-msg">{syncMsg}</span>}
                         <button
@@ -362,7 +391,9 @@ const KbQA: React.FC<Props> = ({ sessionId }) => {
                                     : '知识库还是空的，请先到「知识库」页面上传文档'
                                 : mode === 'compare'
                                     ? '同一问题将并发发给标准框架与 LangChain，并对比耗时'
-                                    : '答案只会来自知识库内容；找不到依据时会直接告知不存在'}
+                                    : mode === 'auto'
+                                        ? '知识库优先作答；知识库无依据时自动转向网络搜索，网络答案会明确标注「来自网络」'
+                                        : '答案只会来自知识库内容；找不到依据时会直接告知不存在'}
                         </div>
                         {docs.length === 0 && foreignCount > 0 && (
                             <button className="kbqa-adopt-btn" onClick={adoptDocs} disabled={adopting}>
@@ -477,45 +508,78 @@ const CopyButton: React.FC<{ text: string }> = ({ text }) => {
     )
 }
 
-/** 单引擎答案卡片 (标准框架 / LangChain 共用) */
-const AnswerCard: React.FC<{ result: QAResponse; engineLabel?: string; winner?: boolean }> = ({ result, engineLabel, winner }) => (
-    <div className={`kbqa-answer-card ${result.grounded ? 'ok' : 'no'}${winner ? ' winner' : ''}`}>
-        <div className="kbqa-answer-status">
-            {engineLabel && <span className="kbqa-engine-badge">{engineLabel}</span>}
-            {winner && <span className="kbqa-badge win">更快</span>}
-            <span className={`kbqa-badge ${result.grounded ? 'ok' : 'no'}`}>
-                {result.grounded ? '有依据' : '不存在'}
-            </span>
-            <span className="kbqa-meta">
-                {result.grounded
-                    ? `匹配度 ${result.topScore.toFixed(3)}`
-                    : (GATE_LABEL[result.gate] || result.gate)}
-            </span>
-            <TimingBadge r={result} />
-        </div>
-        <div className="kbqa-answer-text">{result.answer}</div>
-        <div className="kbqa-answer-actions">
-            <CopyButton text={result.answer} />
-        </div>
-        {!result.grounded && <div className="kbqa-answer-reason">{result.reason}</div>}
-        {result.citations.length > 0 && (
-            <div className="kbqa-citations">
-                <div className="kbqa-citations-label">引用来源</div>
-                {result.citations.map(c => (
-                    <div key={c.index} className="kbqa-citation">
-                        <div className="kbqa-citation-head">
-                            <span className="kbqa-citation-idx">[{c.index}]</span>
-                            <span className="kbqa-citation-doc">{c.docTitle}</span>
-                            <span className="kbqa-citation-chunk">片段 {c.chunkIndex + 1}</span>
-                            <span className="kbqa-citation-score">{c.score.toFixed(3)}</span>
-                        </div>
-                        <div className="kbqa-citation-text">{c.text}</div>
-                    </div>
-                ))}
+/** 单引擎答案卡片 (标准框架 / LangChain / 智能路由-web 共用) */
+const AnswerCard: React.FC<{ result: QAResponse; engineLabel?: string; winner?: boolean }> = ({ result, engineLabel, winner }) => {
+    const isWeb = result.source === 'web'
+    return (
+        <div className={`kbqa-answer-card ${result.grounded ? (isWeb ? 'web' : 'ok') : 'no'}${winner ? ' winner' : ''}`}>
+            <div className="kbqa-answer-status">
+                {engineLabel && <span className="kbqa-engine-badge">{engineLabel}</span>}
+                {winner && <span className="kbqa-badge win">更快</span>}
+                {isWeb ? (
+                    <span className="kbqa-badge web">来自网络</span>
+                ) : (
+                    <span className={`kbqa-badge ${result.grounded ? 'ok' : 'no'}`}>
+                        {result.grounded ? '有依据' : '不存在'}
+                    </span>
+                )}
+                <span className="kbqa-meta">
+                    {isWeb
+                        ? `知识库未命中 (${GATE_LABEL[result.kbGate || ''] || result.kbGate || '-'})，已转向网络搜索`
+                        : result.grounded
+                            ? `匹配度 ${result.topScore.toFixed(3)}`
+                            : (GATE_LABEL[result.gate] || result.gate)}
+                </span>
+                <TimingBadge r={result} />
             </div>
-        )}
-    </div>
-)
+            <div className="kbqa-answer-text">{result.answer}</div>
+            <div className="kbqa-answer-actions">
+                <CopyButton text={result.answer} />
+            </div>
+            {!result.grounded && <div className="kbqa-answer-reason">{result.reason}</div>}
+            {!result.grounded && result.webFallback?.tried && result.webFallback.error && (
+                <div className="kbqa-answer-reason web">
+                    已尝试网络检索兜底，但未能成功：{result.webFallback.error}
+                </div>
+            )}
+            {!result.grounded && result.webFallback && !result.webFallback.tried && (
+                <div className="kbqa-answer-reason web">网络兜底未启用 (RAG_WEB_FALLBACK=0)</div>
+            )}
+            {result.citations.length > 0 && (
+                <div className="kbqa-citations">
+                    <div className="kbqa-citations-label">引用来源</div>
+                    {result.citations.map(c => (
+                        <div key={c.index} className="kbqa-citation">
+                            <div className="kbqa-citation-head">
+                                <span className="kbqa-citation-idx">[{c.index}]</span>
+                                <span className="kbqa-citation-doc">{c.docTitle}</span>
+                                <span className="kbqa-citation-chunk">片段 {c.chunkIndex + 1}</span>
+                                <span className="kbqa-citation-score">{c.score.toFixed(3)}</span>
+                            </div>
+                            <div className="kbqa-citation-text">{c.text}</div>
+                        </div>
+                    ))}
+                </div>
+            )}
+            {isWeb && (result.sources?.length ?? 0) > 0 && (
+                <div className="kbqa-web-sources">
+                    <div className="kbqa-citations-label">网络来源 (非知识库)</div>
+                    {(result.sources || []).map(s => (
+                        <a key={s.index} className="kbqa-web-source" href={s.url} target="_blank" rel="noopener noreferrer">
+                            <div className="kbqa-web-source-head">
+                                <span className="kbqa-citation-idx">[{s.index}]</span>
+                                <span className="kbqa-web-source-title">{s.title}</span>
+                            </div>
+                            {(s.snippet || s.excerpt) && (
+                                <div className="kbqa-citation-text">{s.snippet || s.excerpt}</div>
+                            )}
+                        </a>
+                    ))}
+                </div>
+            )}
+        </div>
+    )
+}
 
 /** 加载指示器: 超过 2 秒显示等待计时, 避免 LLM 慢时误以为卡死 */
 const LoadingIndicator: React.FC<{ label: string }> = ({ label }) => {

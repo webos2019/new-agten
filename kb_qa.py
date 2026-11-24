@@ -16,6 +16,16 @@ KbQA — 知识库受控问答 (grounded QA with abstention)
   用户问"苹果好吃吗")。这类必须靠 LLM 读证据后自评, 再由 G4 兜底
   校验引用合法性 —— 单靠 prompt 说"不确定就说不知道"并不可靠。
 
+检索质量优化:
+  - LLM 查询扩展: 检索前把问题改写成 2 个检索变体 (同义改写 + 关键词短语),
+    多路召回取最大分, 弥补 hash 向量语义能力不足 (默认开启)
+  - 近重复抑制: 相似证据块去重, 保证送入 LLM 的证据多样性 (见 knowledge_base)
+
+配置 (.env):
+  RAG_QUERY_EXPAND=1        查询扩展开关 (0/off/false 关闭)
+  RAG_EXPAND_VARIANTS=2     变体数量上限 (0-4)
+  RAG_HYDE=0                HyDE 假设性文档检索 (默认关, 语义向量模式下建议开)
+
 输出永远包含: answer / grounded / citations / reason / top_score
 拒答时 grounded=false, answer 为统一话术, reason 说明卡在哪一层。
 """
@@ -23,13 +33,18 @@ KbQA — 知识库受控问答 (grounded QA with abstention)
 from __future__ import annotations
 
 import json
+import os
 import re
 import time
 from dataclasses import dataclass, field
 from typing import Any
 
+from dotenv import load_dotenv
+
 from knowledge_base import kb_store, get_kb_namespace
 from deepseek import chat_completion
+
+load_dotenv()
 
 
 # ─── 配置 ──────────────────────────────────────────────
@@ -47,6 +62,40 @@ MAX_EVIDENCE_CHARS = 800
 
 # 答案里允许引用的最多片段数
 MAX_CITATIONS = 3
+
+# ─── 查询扩展 (检索召回优化) ──────────────────────────
+# LLM 先把问题改写成检索变体 (同义改写 + 关键词短语), 多路召回取最大分。
+# hash 向量语义能力弱 (字符 n-gram, 无同义泛化), 扩展能把"问法不同"的
+# 表述拉回与库内文本重合的词面, 是召回率提升最大的一项。
+QUERY_EXPAND_ENABLED = (os.getenv("RAG_QUERY_EXPAND", "1") or "1").strip().lower() not in (
+    "0", "off", "false", "no",
+)
+EXPAND_VARIANTS = max(0, min(int(os.getenv("RAG_EXPAND_VARIANTS", "2") or 2), 4))
+MIN_EXPAND_QUESTION_CHARS = 4   # 问题过短时扩展没有意义, 直接跳过
+
+_EXPAND_PROMPT = """你是知识库检索查询优化器。把用户问题改写成用于向量检索的变体, 提高召回率。
+
+要求:
+- 变体1: 换一种问法 (同义改写, 保持语义一致)
+- 变体2: 提取问题的核心关键词, 组成检索短语
+- 不引入原问题没有的意图; 每个变体不超过 40 字
+- 只输出一个 JSON 对象, 不要任何其他文字, 不要 markdown 代码块
+
+输出格式:
+{"variants": ["变体1", "变体2"]}"""
+
+# ─── HyDE (假设性文档嵌入, 默认关闭) ────────────────────
+# 让 LLM 先写一段"假设性答案", 用它作为额外检索查询。
+# 收益依赖 embedding 的语义泛化能力: hash 字符 n-gram 向量下收益有限,
+# EMBEDDING_MODE=api (语义向量) 时建议开启。
+HYDE_ENABLED = (os.getenv("RAG_HYDE", "0") or "0").strip().lower() in ("1", "on", "true", "yes")
+
+_HYDE_PROMPT = """针对下面的问题, 直接写一段 80~120 字的假设性答案段落 (HyDE)。
+
+要求:
+- 假设答案成立的场景下, 真实资料里可能出现的表述与关键词都要出现
+- 不解释你在做什么, 不加引号, 只输出段落本身
+- 保持与问题相同的语言"""
 
 # 拒答统一话术
 ABSTAIN_ANSWER = "知识库中不存在相关信息。"
@@ -87,18 +136,25 @@ class QAResult:
     elapsed_ms: float = 0.0             # 端到端耗时 (性能对比用)
     retrieval_ms: float = 0.0           # 检索阶段耗时
     llm_ms: float = 0.0                 # LLM 生成阶段耗时
+    expand_ms: float = 0.0              # 查询扩展耗时
+    hyde_ms: float = 0.0                # HyDE 假设性文档生成耗时
+    query_variants: list[str] = field(default_factory=list)  # 检索变体 (不含原始问题)
 
     def to_api(self) -> dict[str, Any]:
         return {
             "answer": self.answer,
             "grounded": self.grounded,
             "reason": self.reason,
+            "source": "kb",
             "gate": self.gate,
             "topScore": round(self.top_score, 4),
             "citations": [c.to_api() for c in self.citations],
             "elapsedMs": round(self.elapsed_ms),
             "retrievalMs": round(self.retrieval_ms),
             "llmMs": round(self.llm_ms),
+            "expandMs": round(self.expand_ms),
+            "hydeMs": round(self.hyde_ms),
+            "queryVariants": self.query_variants,
         }
 
 
@@ -201,6 +257,103 @@ def _parse_llm_json(raw: str) -> dict[str, Any] | None:
     return candidates[-1] if candidates else None
 
 
+def _parse_variants(raw: str) -> list[str]:
+    """从 LLM 输出里稳健地抠出 {"variants": [...]} 的字符串列表
+
+    兼容: 纯 JSON / ```json 包裹 / 思考文本 + JSON (扫描平衡块)。
+    """
+    if not raw:
+        return []
+    text = raw.strip()
+    text = re.sub(r"^```(?:json)?\s*", "", text)
+    text = re.sub(r"\s*```$", "", text)
+
+    obj: dict[str, Any] | None = None
+    try:
+        parsed = json.loads(text)
+        if isinstance(parsed, dict):
+            obj = parsed
+    except Exception:
+        for cand in _extract_balanced_json_objects(text):
+            if "variants" in cand:
+                obj = cand
+                break
+    if obj is None:
+        return []
+
+    raw_list = obj.get("variants")
+    if not isinstance(raw_list, list):
+        return []
+    out: list[str] = []
+    for v in raw_list:
+        if isinstance(v, str) and v.strip():
+            out.append(v.strip())
+    return out
+
+
+async def _expand_query(question: str) -> tuple[list[str], float]:
+    """LLM 查询扩展: 生成检索变体 (未启用/失败时返回空列表, 走原始问题)。"""
+    if not QUERY_EXPAND_ENABLED or EXPAND_VARIANTS <= 0:
+        return [], 0.0
+    if len(question) < MIN_EXPAND_QUESTION_CHARS:
+        return [], 0.0
+
+    t0 = time.perf_counter()
+    try:
+        resp = await chat_completion(
+            messages=[{
+                "role": "user",
+                "content": f"{_EXPAND_PROMPT}\n\n【用户问题】\n{question}",
+            }],
+            temperature=0.3,      # 扩展需要一点发散, 但不能离题
+            max_tokens=512,
+        )
+        raw = (resp.choices[0].message.content or "").strip()
+    except Exception as e:
+        print(f"[kb-qa] 查询扩展失败, 使用原始问题检索: {e}")
+        return [], (time.perf_counter() - t0) * 1000
+    expand_ms = (time.perf_counter() - t0) * 1000
+
+    variants: list[str] = []
+    seen = {question}
+    for v in _parse_variants(raw):
+        if v in seen:
+            continue
+        seen.add(v)
+        variants.append(v)
+        if len(variants) >= EXPAND_VARIANTS:
+            break
+
+    if variants:
+        print(f"[kb-qa] 查询扩展: {question[:30]!r} → {variants}")
+    return variants, expand_ms
+
+
+async def _hyde_passage(question: str) -> tuple[str, float]:
+    """HyDE: 生成假设性答案段落作为额外检索查询 (未启用/失败时返回空串)。"""
+    if not HYDE_ENABLED:
+        return "", 0.0
+    t0 = time.perf_counter()
+    try:
+        resp = await chat_completion(
+            messages=[{
+                "role": "user",
+                "content": f"{_HYDE_PROMPT}\n\n【问题】\n{question}",
+            }],
+            temperature=0.5,      # 假设性文档需要一点发散
+            max_tokens=512,
+        )
+        passage = (resp.choices[0].message.content or "").strip()
+    except Exception as e:
+        print(f"[kb-qa] HyDE 生成失败, 跳过: {e}")
+        return "", (time.perf_counter() - t0) * 1000
+    # 去掉推理模型可能输出的引号包裹与多余空白
+    passage = passage.strip("\"\n")
+    if passage:
+        print(f"[kb-qa] HyDE: {question[:30]!r} → {passage[:50]!r}...")
+    return passage, (time.perf_counter() - t0) * 1000
+
+
 # ─── 核心问答 ──────────────────────────────────────────
 
 async def answer_from_kb(
@@ -222,15 +375,26 @@ async def answer_from_kb(
     namespace = get_kb_namespace(session_id)
     t_start = time.perf_counter()
 
-    # ── 检索 ──
+    # ── 查询扩展 (LLM 生成检索变体, 失败自动回退原始问题) ──
+    query_variants, expand_ms = await _expand_query(question)
+    queries = [question, *query_variants]
+
+    # ── HyDE (假设性文档作为额外检索查询, 默认关闭) ──
+    hyde_text, hyde_ms = await _hyde_passage(question)
+    if hyde_text:
+        queries.append(hyde_text)
+
+    # ── 检索 (多查询融合: 每路独立召回, 同块取最大分) ──
     t_ret = time.perf_counter()
     try:
-        results = await kb_store.search(namespace, question, limit=top_k)
+        results = await kb_store.search_multi(namespace, queries, limit=top_k)
     except Exception as e:
         return QAResult(
             answer=ABSTAIN_ANSWER, grounded=False,
             reason=f"检索失败: {e}", gate="G1",
             elapsed_ms=(time.perf_counter() - t_start) * 1000,
+            expand_ms=expand_ms,
+            query_variants=query_variants,
             retrieval_ms=(time.perf_counter() - t_ret) * 1000,
         )
     retrieval_ms = (time.perf_counter() - t_ret) * 1000
@@ -241,6 +405,9 @@ async def answer_from_kb(
         res.elapsed_ms = (time.perf_counter() - t_start) * 1000
         res.retrieval_ms = retrieval_ms
         res.llm_ms = llm_ms
+        res.expand_ms = expand_ms
+        res.hyde_ms = hyde_ms
+        res.query_variants = query_variants
         return res
 
     # ── G1: 无检索结果 ──

@@ -14,12 +14,17 @@ KnowledgeBase — 知识库向量存储 + 文档分块 + 语义搜索
 - 向量化: embedding.py 批量转向量 (hash 模式默认, 零 API key)
 - 搜索: 混合检索 = Chroma 向量召回 (HNSW ANN)
         + 关键词召回 (中英分词重合度) 加权融合, 补足纯向量在中文场景的漏召
+- 多查询融合: search_multi 支持原始问题 + 检索变体多路召回 (kb_qa 的 LLM 查询扩展),
+        每路独立检索、同一分块取最大分, 分数尺度与单查询一致
+- 近重复抑制: 已选证据块 token Jaccard >= RAG_NEAR_DUP_JACCARD (默认 0.8) 的候选跳过,
+        保证送入 LLM 的证据多样性 (滑窗重叠容易产生高度相似块)
 - 持久化: 内存缓存 + Write-Through (Chroma 向量 / SQLite 元数据)
 - 降级: embedding 未配置时静默返回空结果
 """
 
 from __future__ import annotations
 
+import os
 import re
 import time
 import uuid
@@ -32,8 +37,12 @@ from embedding import (
     is_embedding_configured,
     get_embedding_model_id,
 )
+from dotenv import load_dotenv
+
 from sqlite_store import SQLitePersistence
 from chroma_store import ChromaKBStore
+
+load_dotenv()
 
 
 # ─── 常量 ──────────────────────────────────────────────
@@ -44,6 +53,7 @@ MAX_SEARCH_RESULTS = 5          # 搜索返回上限
 HYBRID_ALPHA = 0.65             # 混合检索: 向量分权重 (关键词权重 = 1 - alpha)
 KEYWORD_CANDIDATE_SCORE = 0.30  # 关键词候选门槛 (补召回向量漏掉的强匹配块)
 FUSED_THRESHOLD = 0.15          # 融合分最终门控 (加权融合天然低于单路分, 独立设定)
+NEAR_DUP_JACCARD = float(os.getenv("RAG_NEAR_DUP_JACCARD", "0.8") or 0.8)  # 近重复抑制阈值
 MAX_INJECT_RESULTS = 3          # 注入模型上下文的上限
 MAX_INJECT_CHARS = 500          # 单条注入文本上限
 
@@ -461,15 +471,35 @@ class KnowledgeBaseStore:
         query: str,
         limit: int = MAX_SEARCH_RESULTS,
     ) -> list[KnowledgeSearchResult]:
-        """
-        混合语义搜索: 向量召回 + 关键词召回加权融合。
+        """单查询混合检索 (兼容入口, 详见 search_multi)。"""
+        return await self.search_multi(namespace, [query], limit)
 
-        - 向量召回: Chroma HNSW cosine ANN (score = 1 - distance)
-        - 关键词召回: 与 query 有强词面重合的分块 (补足纯向量在中文场景的漏召)
+    async def search_multi(
+        self,
+        namespace: str,
+        queries: list[str],
+        limit: int = MAX_SEARCH_RESULTS,
+    ) -> list[KnowledgeSearchResult]:
+        """
+        多查询混合语义搜索: 向量召回 + 关键词召回加权融合。
+
+        - queries: [原始问题, 变体1, ...] (kb_qa 的 LLM 查询扩展产出)
+        - 向量召回: 每个查询独立 Chroma HNSW ANN, 同一分块取各查询最大分
+        - 关键词召回: 每个查询独立分词打分, 同样取最大分
         - 两路候选按 HYBRID_ALPHA 加权融合, 融合分 >= FUSED_THRESHOLD 才返回
+          (每路取最大分, 融合分尺度与单查询检索一致, G2 阈值语义不变)
+        - 近重复抑制: 与已选块 token Jaccard >= NEAR_DUP_JACCARD 的候选跳过,
+          保证证据多样性; 检索结果不足 limit 时继续向下补齐
         - embedding 不可用或失败时自动降级为纯关键词检索
         """
-        if not query or not query.strip():
+        qs: list[str] = []
+        seen: set[str] = set()
+        for q in queries or []:
+            q = (q or "").strip()
+            if q and q not in seen:
+                seen.add(q)
+                qs.append(q)
+        if not qs:
             return []
 
         ns = self._get_chunks_namespace(namespace)
@@ -479,34 +509,42 @@ class KnowledgeBaseStore:
         docs = self._get_docs_namespace(namespace)
         vector_scores: dict[str, float] = {}
 
-        # ── 路线 1: 向量召回 (Chroma ANN) ──
+        # ── 路线 1: 向量召回 (每查询独立 ANN, 同块取最大分) ──
         if is_embedding_configured():
-            try:
-                query_embedding = await embed_query(query)
-            except Exception as e:
-                print(f"[knowledge-base] embed_query 失败, 降级为纯关键词检索: {e}")
-                query_embedding = None
+            # 模型漂移检测: embedding 模型变更 → 先迁移旧分块再检索
+            await self._ensure_namespace_embeddings(namespace)
+            for q in qs:
+                try:
+                    query_embedding = await embed_query(q)
+                except Exception as e:
+                    print(f"[knowledge-base] embed_query 失败, 降级为纯关键词检索: {e}")
+                    continue
+                if query_embedding is None:
+                    continue
+                if not (self._chroma and self._chroma.is_enabled):
+                    continue
+                # 候选池放宽, 给融合排序留余量
+                pool = max(limit * 4, 20)
+                for hit in self._chroma.query(namespace, query_embedding, pool):
+                    cid = hit["chunk_id"]
+                    score = hit["score"]
+                    if score > vector_scores.get(cid, 0.0):
+                        vector_scores[cid] = score
 
-            if query_embedding is not None:
-                # 模型漂移检测: embedding 模型变更 → 先迁移旧分块再检索
-                await self._ensure_namespace_embeddings(namespace)
-                if self._chroma and self._chroma.is_enabled:
-                    # 候选池放宽, 给融合排序留余量
-                    pool = max(limit * 4, 20)
-                    hits = self._chroma.query(namespace, query_embedding, pool)
-                    for hit in hits:
-                        # 以内存中的 chunk 为准 (文本/归属一致), 只取 Chroma 的分数
-                        vector_scores[hit["chunk_id"]] = hit["score"]
-
-        # ── 路线 2: 关键词召回 ──
-        query_tokens = self._tokenize(query)
+        # ── 路线 2: 关键词召回 (每查询独立打分, 同块取最大分) ──
         keyword_scores: dict[str, float] = {}
-        for chunk in ns.values():
-            if not chunk.text:
+        for q in qs:
+            query_tokens = self._tokenize(q)
+            if not query_tokens:
                 continue
-            ks = self._keyword_score(query_tokens, self._chunk_tokens(chunk))
-            if ks >= KEYWORD_CANDIDATE_SCORE:
-                keyword_scores[chunk.chunk_id] = ks
+            for chunk in ns.values():
+                if not chunk.text:
+                    continue
+                ks = self._keyword_score(query_tokens, self._chunk_tokens(chunk))
+                if ks < KEYWORD_CANDIDATE_SCORE:
+                    continue
+                if ks > keyword_scores.get(chunk.chunk_id, 0.0):
+                    keyword_scores[chunk.chunk_id] = ks
 
         # ── 融合排序 ──
         # 按 namespace 插入顺序遍历候选: 同分时顺序稳定可复现 (set 遍历顺序随机)
@@ -522,10 +560,29 @@ class KnowledgeBaseStore:
             if fused_score >= FUSED_THRESHOLD:
                 fused.append((chunk, fused_score))
 
-        # 稳定排序: 同分保留 namespace 插入顺序
         fused.sort(key=lambda pair: pair[1], reverse=True)
+
+        # ── 近重复抑制 (证据多样性) + 补齐 ──
+        selected: list[tuple[KnowledgeChunk, float]] = []
+        selected_tokens: list[set[str]] = []
+        for chunk, score in fused:
+            if len(selected) >= limit:
+                break
+            toks = self._chunk_tokens(chunk)
+            if toks:
+                is_dup = False
+                for st in selected_tokens:
+                    union = len(toks | st)
+                    if union and len(toks & st) / union >= NEAR_DUP_JACCARD:
+                        is_dup = True
+                        break
+                if is_dup:
+                    continue
+            selected.append((chunk, score))
+            selected_tokens.append(toks)
+
         results: list[KnowledgeSearchResult] = []
-        for chunk, score in fused[:limit]:
+        for chunk, score in selected:
             doc = docs.get(chunk.doc_id)
             results.append(KnowledgeSearchResult(
                 chunk=chunk,

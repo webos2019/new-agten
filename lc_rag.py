@@ -8,7 +8,9 @@ LC-RAG — LangChain + Chroma 备用 RAG 框架
 架构:
   入库: RecursiveCharacterTextSplitter 中文感知分块 → PyEmbeddingAdapter
         (复用 embedding.py, 当前 hash 512 维) → langchain_chroma.Chroma upsert
-  问答: Chroma similarity_search_with_score (HNSW cosine) → 分数过滤
+  问答: Chroma similarity_search_with_score (HNSW cosine) 取宽候选池
+        → 关键词重合度加权融合 (与主框架同款混合检索, hash 向量语义弱时的关键补召回)
+        → 融合分门控 + 近重复抑制 (token Jaccard, 防重复导入/滑窗重叠淹没证据)
         → 复用 kb_qa 的受控问答 Prompt + JSON 解析 (含 grounded/used 门控)
         → ChatOpenAI (商汤 SenseTime, OpenAI 兼容) 生成带引用答案
 
@@ -19,9 +21,9 @@ LC-RAG — LangChain + Chroma 备用 RAG 框架
   GET  /api/kb/lc/status   索引状态
 
 配置 (.env):
-  LC_CHROMA_PATH=data/chroma_lc   备用索引落盘目录
-  LC_MIN_SCORE=0.2                检索分门控 (score = 1 - cosine_distance)
-  LC_TOP_K=5                      送入 LLM 的证据条数上限
+  LC_CHROMA_PATH=data/chroma_lc     备用索引落盘目录
+  LC_MIN_SCORE=0.15                 融合分门控 (fused = 0.65*向量 + 0.35*关键词)
+  LC_TOP_K=5                        送入 LLM 的证据条数上限
 
 依赖: pip install langchain langchain-chroma langchain-openai
 LangChain 未安装时 LC_AVAILABLE=False, 路由返回明确错误而非崩溃。
@@ -39,8 +41,10 @@ from dotenv import load_dotenv
 load_dotenv()
 
 LC_CHROMA_PATH = os.getenv("LC_CHROMA_PATH", "data/chroma_lc")
-LC_MIN_SCORE = float(os.getenv("LC_MIN_SCORE", "0.2") or 0.2)
+LC_MIN_SCORE = float(os.getenv("LC_MIN_SCORE", "0.15") or 0.15)
 LC_TOP_K = int(os.getenv("LC_TOP_K", "5") or 5)
+LC_HYBRID_ALPHA = 0.65          # 混合检索: 向量分权重 (关键词权重 = 1 - alpha)
+LC_NEAR_DUP_JACCARD = 0.8       # 近重复抑制: token Jaccard 阈值
 LC_CHUNK_SIZE = 500
 LC_CHUNK_OVERLAP = 50
 LC_MAX_EVIDENCE_CHARS = 800
@@ -154,6 +158,68 @@ def _store_count(store: Chroma) -> int:
         return len((store.get() or {}).get("ids", []))
     except Exception:
         return 0
+
+
+# ─── 混合检索 (与主框架同款: 向量 + 关键词加权融合) ───
+# hash 向量是字符 n-gram, 无语义泛化: "奖金" 块与 "智能体比赛奖金" 的向量分
+# 可能低于满篇 "智能体" 的噪声块而漏召回; 关键词重合度补足这一路。
+
+def _tokenize(text: str) -> set[str]:
+    """中英混合分词 (复用主框架逻辑: 中文单字+双字组, 英文按词)"""
+    from knowledge_base import KnowledgeBaseStore
+
+    return KnowledgeBaseStore._tokenize(text)
+
+
+def _keyword_score(query_tokens: set[str], text_tokens: set[str]) -> float:
+    """关键词重合度 (复用主框架逻辑)"""
+    from knowledge_base import KnowledgeBaseStore
+
+    return KnowledgeBaseStore._keyword_score(query_tokens, text_tokens)
+
+
+def _retrieve(store: Chroma, question: str, top_k: int) -> list[dict[str, Any]]:
+    """混合检索: Chroma ANN 宽候选池 → 向量/关键词加权融合 → 门控 → 近重复抑制
+
+    返回 [{"doc", "vec", "kw", "score"(融合分)}], 按融合分降序, 截取 top_k。
+    """
+    pairs = store.similarity_search_with_score(question, k=max(top_k * 4, 20))
+    q_tokens = _tokenize(question)
+
+    scored: list[dict[str, Any]] = []
+    for doc, dist in pairs:
+        vec_score = 1.0 - float(dist)
+        kw_score = _keyword_score(q_tokens, _tokenize(doc.page_content or ""))
+        fused = LC_HYBRID_ALPHA * vec_score + (1.0 - LC_HYBRID_ALPHA) * kw_score
+        if fused >= LC_MIN_SCORE:
+            scored.append({
+                "doc": doc,
+                "vec": vec_score,
+                "kw": kw_score,
+                "score": fused,
+            })
+
+    scored.sort(key=lambda s: s["score"], reverse=True)
+
+    # 近重复抑制: 重复导入/滑窗重叠产生的高度相似块只保留一条
+    selected: list[dict[str, Any]] = []
+    selected_tokens: list[set[str]] = []
+    for s in scored:
+        if len(selected) >= top_k:
+            break
+        toks = _tokenize(s["doc"].page_content or "")
+        if toks:
+            is_dup = False
+            for st in selected_tokens:
+                union = len(toks | st)
+                if union and len(toks & st) / union >= LC_NEAR_DUP_JACCARD:
+                    is_dup = True
+                    break
+            if is_dup:
+                continue
+        selected.append(s)
+        selected_tokens.append(toks)
+    return selected
 
 
 # ─── 入库 ──────────────────────────────────────────────
@@ -275,28 +341,19 @@ def ask(namespace: str, question: str, top_k: int = LC_TOP_K) -> dict[str, Any]:
     if not question:
         return _abstain("问题为空", "G1")
 
-    # ── 检索 (候选放宽, 精选取 top_k) ──
+    # ── 检索 (混合: ANN 宽候选 → 向量+关键词融合 → 门控 → 去重) ──
     t_ret = time.perf_counter()
     try:
         store = _get_store(namespace)
-        pairs = store.similarity_search_with_score(
-            question, k=max(top_k * 3, 8)
-        )
+        scored = _retrieve(store, question, top_k)
     except Exception as e:
         retrieval_ms = (time.perf_counter() - t_ret) * 1000
         return _abstain(f"LangChain 检索失败: {e}", "G1")
     retrieval_ms = (time.perf_counter() - t_ret) * 1000
 
-    scored: list[dict[str, Any]] = []
-    for doc, dist in pairs:
-        score = 1.0 - float(dist)
-        if score >= LC_MIN_SCORE:
-            scored.append({"doc": doc, "score": score})
-    scored = scored[:top_k]
-
     if not scored:
         return _abstain(
-            f"LangChain 检索无相关内容 (门控分 {LC_MIN_SCORE})", "G1"
+            f"LangChain 检索无相关内容 (融合分门控 {LC_MIN_SCORE})", "G1"
         )
 
     # ── 证据拼装 (与主框架 kb_qa 格式一致) ──
@@ -400,6 +457,7 @@ def status(namespace: str) -> dict[str, Any]:
         "path": LC_CHROMA_PATH,
         "chunks": _store_count(store),
         "minScore": LC_MIN_SCORE,
+        "hybridAlpha": LC_HYBRID_ALPHA,
         "topK": LC_TOP_K,
         "embeddingMode": EFFECTIVE_MODE,
         "llmModel": LLM_MODEL,

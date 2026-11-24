@@ -1168,6 +1168,22 @@ body::before {
     text-align: center;
 }
 
+.kb-file-picked {
+    font-size: 0.78rem;
+    color: var(--text-primary);
+    background: var(--bg-secondary, rgba(127, 127, 127, 0.12));
+    border: 1px dashed var(--border-color, rgba(127, 127, 127, 0.35));
+    border-radius: 6px;
+    padding: 0.45rem 0.6rem;
+    word-break: break-all;
+    text-align: center;
+}
+
+.kb-file-size {
+    color: var(--text-secondary);
+    margin-left: 0.35rem;
+}
+
 .kb-preview-input-row {
     display: flex;
     gap: 0.5rem;
@@ -1556,6 +1572,10 @@ body::before {
     border-left: 3px solid #ef4444;
 }
 
+.kbqa-answer-card.web {
+    border-left: 3px solid #3b82f6;
+}
+
 .kbqa-answer-card.error {
     border-left: 3px solid #f59e0b;
 }
@@ -1587,6 +1607,11 @@ body::before {
 .kbqa-badge.err {
     color: #f59e0b;
     background: rgba(245, 158, 11, 0.12);
+}
+
+.kbqa-badge.web {
+    color: #3b82f6;
+    background: rgba(59, 130, 246, 0.12);
 }
 
 .kbqa-meta {
@@ -1649,6 +1674,12 @@ body::before {
     border-top: 1px dashed var(--cyan-border);
 }
 
+.kbqa-answer-reason.web {
+    color: #93c5fd;
+    border-top: none;
+    padding-top: 0;
+}
+
 /* ── 引用来源 ── */
 
 .kbqa-citations {
@@ -1665,6 +1696,45 @@ body::before {
     color: var(--text-secondary);
     text-transform: uppercase;
     letter-spacing: 0.04em;
+}
+
+/* ── 网络来源 (智能路由 Web 兜底, 非知识库) ── */
+
+.kbqa-web-sources {
+    display: flex;
+    flex-direction: column;
+    gap: 0.5rem;
+    padding-top: 0.5rem;
+    border-top: 1px dashed var(--cyan-border);
+}
+
+.kbqa-web-source {
+    display: block;
+    padding: 0.5rem;
+    background: rgba(59, 130, 246, 0.05);
+    border: 1px solid rgba(59, 130, 246, 0.18);
+    border-radius: 6px;
+    text-decoration: none;
+    transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.kbqa-web-source:hover {
+    background: rgba(59, 130, 246, 0.1);
+    border-color: rgba(59, 130, 246, 0.45);
+}
+
+.kbqa-web-source-head {
+    display: flex;
+    align-items: center;
+    gap: 0.4rem;
+    margin-bottom: 0.3rem;
+    font-size: 0.7rem;
+}
+
+.kbqa-web-source-title {
+    color: #93c5fd;
+    font-weight: 600;
+    word-break: break-all;
 }
 
 .kbqa-citation {

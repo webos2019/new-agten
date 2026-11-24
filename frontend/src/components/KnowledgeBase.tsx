@@ -58,10 +58,11 @@ const KnowledgeBase: React.FC<Props> = ({ sessionId }) => {
     const [uploadMode, setUploadMode] = useState<'text' | 'file' | 'url'>('text')
     const [title, setTitle] = useState('')
     const [textContent, setTextContent] = useState('')
-    const [filePath, setFilePath] = useState('')
+    const [pickedFile, setPickedFile] = useState<File | null>(null)
     const [url, setUrl] = useState('')
     const [uploading, setUploading] = useState(false)
     const [uploadMsg, setUploadMsg] = useState<{ type: 'success' | 'error'; text: string } | null>(null)
+    const uploadFileRef = useRef<HTMLInputElement>(null)
 
     // 搜索
     const [searchQuery, setSearchQuery] = useState('')
@@ -104,6 +105,27 @@ const KnowledgeBase: React.FC<Props> = ({ sessionId }) => {
         loadDocuments()
     }, [loadDocuments])
 
+    // File → data URL (浏览器真实加载文件内容, 不走服务器路径)
+    const readAsDataUrl = (file: File): Promise<string> => new Promise((resolve, reject) => {
+        const reader = new FileReader()
+        reader.onload = () => resolve(String(reader.result || ''))
+        reader.onerror = () => reject(new Error('读取文件失败'))
+        reader.readAsDataURL(file)
+    })
+
+    // 上传区: 选择本地文件 (标题为空时自动用文件名填充)
+    const handleUploadFilePick = (e: React.ChangeEvent<HTMLInputElement>) => {
+        const file = e.target.files?.[0]
+        if (!file) return
+        setPickedFile(file)
+        if (!title.trim()) {
+            const stem = file.name.replace(/\.[^.]+$/, '')
+            setTitle(stem || file.name)
+        }
+        // 允许重复选同一文件
+        e.target.value = ''
+    }
+
     // 上传文档
     const handleUpload = async () => {
         if (!sessionId) return
@@ -115,8 +137,9 @@ const KnowledgeBase: React.FC<Props> = ({ sessionId }) => {
                 if (!textContent.trim()) { setUploadMsg({ type: 'error', text: '请输入文本内容' }); return }
                 body.text = textContent
             } else if (uploadMode === 'file') {
-                if (!filePath.trim()) { setUploadMsg({ type: 'error', text: '请输入文件路径' }); return }
-                body.filePath = filePath
+                if (!pickedFile) { setUploadMsg({ type: 'error', text: '请选择本地文件' }); return }
+                body.fileName = pickedFile.name
+                body.fileBase64 = await readAsDataUrl(pickedFile)
             } else if (uploadMode === 'url') {
                 if (!url.trim()) { setUploadMsg({ type: 'error', text: '请输入URL' }); return }
                 body.url = url
@@ -131,11 +154,11 @@ const KnowledgeBase: React.FC<Props> = ({ sessionId }) => {
                 setUploadMsg({ type: 'error', text: data.error || '上传失败' })
             } else {
                 setUploadMsg({ type: 'success', text: `上传成功: ${data.document.chunkCount} 个分块, ${data.document.charCount} 字` })
-                setTitle(''); setTextContent(''); setFilePath(''); setUrl('')
+                setTitle(''); setTextContent(''); setPickedFile(null); setUrl('')
                 await loadDocuments()
             }
         } catch {
-            setUploadMsg({ type: 'error', text: '网络错误' })
+            setUploadMsg({ type: 'error', text: '读取文件失败或网络错误' })
         } finally {
             setUploading(false)
         }
@@ -318,13 +341,31 @@ const KnowledgeBase: React.FC<Props> = ({ sessionId }) => {
                         />
                     )}
                     {uploadMode === 'file' && (
-                        <input
-                            type="text"
-                            className="kb-input"
-                            placeholder="本地文件路径（如：c:\\docs\\manual.pdf）"
-                            value={filePath}
-                            onChange={e => setFilePath(e.target.value)}
-                        />
+                        <div className="kb-preview-upload-area">
+                            <input
+                                ref={uploadFileRef}
+                                type="file"
+                                style={{ display: 'none' }}
+                                onChange={handleUploadFilePick}
+                                accept=".pdf,.docx,.xlsx,.xlsm,.md,.txt,.html,.htm,.csv,.json,.log,.yaml,.yml,.py"
+                            />
+                            <button
+                                className="kb-btn-primary kb-preview-pick"
+                                onClick={() => uploadFileRef.current?.click()}
+                                disabled={uploading}
+                            >
+                                📂 选择本地文件
+                            </button>
+                            {pickedFile && (
+                                <div className="kb-file-picked">
+                                    📄 {pickedFile.name}
+                                    <span className="kb-file-size">({(pickedFile.size / 1024).toFixed(1)} KB)</span>
+                                </div>
+                            )}
+                            <div className="kb-preview-formats">
+                                文件在浏览器本地加载后上传，支持 PDF / DOCX / XLSX / MD / TXT / HTML / CSV / JSON
+                            </div>
+                        </div>
                     )}
                     {uploadMode === 'url' && (
                         <input

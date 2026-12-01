@@ -52,6 +52,19 @@ python app.py
 
 打开 http://localhost:8000 即可使用。
 
+### 前端构建（修改 frontend/src 后必做）
+
+页面由 React 构建产物 `static/dist` 提供，仓库已包含一份可直接运行的构建结果。
+只在改动 `frontend/src` 时才需要重新构建：
+
+```bash
+cd frontend
+npm install
+npm run build   # 产物输出到 ../static/dist
+```
+
+构建完成后刷新页面即可，后端无需重启。
+
 ## 项目结构
 
 ```

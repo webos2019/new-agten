@@ -4,7 +4,7 @@ __pycache__/
 *$py.class
 *.so
 *.egg-info/
-dist/
+/dist/
 build/
 *.egg
 .env

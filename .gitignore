@@ -40,3 +40,13 @@ data/
 # Type checking
 .pyi
 .mypy_cache/
+
+# Node / 前端构建产物
+node_modules/
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+.vite/
+
+# 本地 Agent 工作区记录 (不属于源码)
+.workbuddy/

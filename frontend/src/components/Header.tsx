@@ -1,6 +1,6 @@
 import React from 'react'
 
-export type View = 'chat' | 'kb' | 'kbqa' | 'voice' | 'rageval'
+export type View = 'chat' | 'trace' | 'kb' | 'kbqa' | 'voice' | 'rageval'
 
 interface Props {
     mode: string
@@ -13,6 +13,7 @@ interface Props {
 
 const VIEW_TABS: { id: View; label: string; hint: string }[] = [
     { id: 'chat', label: '对话', hint: '与 AI 助手对话' },
+    { id: 'trace', label: '链路', hint: '推理链路可视化 · 查看 Agent 思考与执行轨迹' },
     { id: 'kb', label: '知识库', hint: '文档知识库 · 上传与管理' },
     { id: 'kbqa', label: '库问答', hint: '知识库问答 · 只答库内内容' },
     { id: 'voice', label: '语音', hint: '实时语音识别 + TTS 合成' },
@@ -71,7 +72,9 @@ const Header: React.FC<Props> = ({ mode, onSetMode, hasMessages, onRegenerate, v
         ? '日间模式（固定），点击切换'
         : '夜间模式（固定），点击切换'
 
-    const subtitle = view === 'kb'
+    const subtitle = view === 'trace'
+        ? '推理链路 · Agent 思考与执行轨迹可视化'
+        : view === 'kb'
         ? '知识库 · 文档上传与管理'
         : view === 'kbqa'
         ? '知识库问答 · 只依据库内内容作答，无依据则明确告知不存在'

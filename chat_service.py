@@ -5,6 +5,7 @@ from typing import Any, AsyncIterator
 
 from chat_session import create_chat_session
 from chat_orchestrator import orchestrate_chat
+from deepseek import reset_usage, get_usage
 from stream import StreamWriter, create_ndjson_stream
 from thread_state import (
     thread_store,
@@ -50,6 +51,9 @@ class ChatService:
         - 流级错误不写入记忆 (安全降级)
         - 超 8 条触发 compaction
         """
+        # 重置本回合 token 用量累计（异步上下文隔离，多会话串线安全）
+        reset_usage()
+
         messages = request_body.get("messages", [])
         skill = request_body.get("skill")
         client_ip_req = request_body.get("clientIP") or client_ip
@@ -90,11 +94,27 @@ class ChatService:
             elif conversation_id:
                 # 已有会话 — 服务端校验
                 conv = registry.get(conversation_id)
-                if conv:
-                    resolved_conversation_id = conv.conversation_id
-                    thread_state = thread_store.get_or_create(conv.thread_id)
-                    # touch 活跃时间
-                    registry.touch(conversation_id)
+                if not conv:
+                    # 前端传来的 conversationId 在服务端已不存在（localStorage 旧 ID /
+                    # 会话被裁剪或删除 / 服务重启后注册表不一致）——兜底新建会话，
+                    # 避免落入"无会话归属"分支导致消息不落盘（静默丢数据）。
+                    conv = registry.create(user_message[:40] if user_message else "新对话")
+                    thread_store.get_or_create(conv.thread_id)
+                    registry.select(conv.conversation_id)
+                resolved_conversation_id = conv.conversation_id
+                thread_state = thread_store.get_or_create(conv.thread_id)
+                # touch 活跃时间
+                registry.touch(conversation_id if registry.get(conversation_id) else conv.conversation_id)
+            else:
+                # 传了 sessionId 但没有 conversationId：选中已有会话或新建，
+                # 保证有 thread_state 可写，消息不丢。
+                conv = registry.get(registry.selected_conversation_id) if registry.selected_conversation_id else None
+                if not conv:
+                    conv = registry.create(user_message[:40] if user_message else "新对话")
+                    registry.select(conv.conversation_id)
+                thread_store.get_or_create(conv.thread_id)
+                resolved_conversation_id = conv.conversation_id
+                thread_state = thread_store.get_or_create(conv.thread_id)
 
         # ── 构建模型上下文 ──
         if thread_state:
@@ -148,7 +168,7 @@ class ChatService:
                     if registry:
                         registry.touch(write_conversation_id)
 
-        async for chunk_line in create_ndjson_stream(on_start):
+        async for chunk_line in create_ndjson_stream(on_start, usage_provider=get_usage):
             yield chunk_line
 
 

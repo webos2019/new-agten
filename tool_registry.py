@@ -1,5 +1,7 @@
 """工具注册表"""
 
+from __future__ import annotations
+
 from typing import Any, Callable, Awaitable
 from dataclasses import dataclass, field
 

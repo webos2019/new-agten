@@ -2,6 +2,17 @@
 
 export type ChatStatus = 'idle' | 'loading' | 'streaming' | 'retrying' | 'error'
 
+// ─── Token Usage ───────────────────────────────────────
+export interface TokenUsage {
+    promptTokens: number
+    completionTokens: number
+    totalTokens: number
+    cachedTokens?: number
+    calls?: number
+    contextWindow: number
+    source: 'api' | 'estimate'
+}
+
 export interface UploadedFile {
     name: string
     size: number
@@ -22,6 +33,8 @@ export interface ChatBlock {
     serverId?: string
     isTruncated?: boolean
     previewChars?: number
+    // Drawcast 白板视频
+    videoUrl?: string
     // Agent step fields
     actionType?: string
     title?: string
@@ -78,6 +91,8 @@ export const slashCommands: SlashCommand[] = [
       action: (ed) => { /* handled in App */ (window as any).__setMode?.('utility-skill'); ed.clear(); } },
     { label: '切换文件模式', icon: '📁', desc: '切换到文件与天气技能', alias: ['file', '文件', 'reader'],
       action: (ed) => { (window as any).__setMode?.('reader-skill'); ed.clear(); } },
+    { label: '生成画板视频', icon: '🎬', desc: '用 drawcast 生成带旁白的白板讲解视频', alias: ['video', '视频', '画板', '动画'],
+      action: (ed) => { (window as any).__setMode?.('video-skill'); ed.insertSkillReference('video-skill'); ed.setValue('请生成一个白板讲解视频：'); } },
     { label: '生成任务清单', icon: '📋', desc: '基于版本方案生成 Tasklist 草稿', alias: ['tasklist', 'task', '任务'],
       action: (ed) => { ed.insertSkillReference('tasklist'); } },
     { label: '引用计算器', icon: '🔢', desc: '插入计算器工具引用', alias: ['calc', '计算'],

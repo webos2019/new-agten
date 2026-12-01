@@ -50,3 +50,6 @@ frontend/.vite/
 
 # 本地 Agent 工作区记录 (不属于源码)
 .workbuddy/
+
+# 生成产物（白板视频 / 对比图 / 临时脚本，可重新生成）
+outputs/

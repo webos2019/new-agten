@@ -55,9 +55,20 @@ export function useConversations() {
             const data = await resp.json()
             if (data.conversations) {
                 setConversations(data.conversations)
-                if (data.selectedConversationId) {
-                    setSelectedId(data.selectedConversationId)
+                // 服务端选中的会话必须真实存在于列表中，否则视为草稿态。
+                // 防止 localStorage 残留的旧 ID（会话被删/裁剪/服务重启）被传给
+                // /api/chat 导致服务端找不到会话、消息不落盘。
+                const serverSelected = data.selectedConversationId || ''
+                const valid = serverSelected && data.conversations.some(
+                    (c: ConversationItem) => c.conversationId === serverSelected
+                )
+                if (valid) {
+                    setSelectedId(serverSelected)
                     setIsDraft(false)
+                } else {
+                    setSelectedId('')
+                    setIsDraft(true)
+                    localStorage.removeItem(SELECTED_KEY)
                 }
             }
         } catch { /* ignore */ }

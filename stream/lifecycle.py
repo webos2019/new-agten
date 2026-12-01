@@ -5,7 +5,12 @@ import time
 import uuid
 from typing import Any, AsyncIterator, Callable, Awaitable
 
-from .protocol import create_start_chunk, create_done_chunk, create_error_chunk
+from .protocol import (
+    create_start_chunk,
+    create_done_chunk,
+    create_error_chunk,
+    create_usage_chunk,
+)
 
 
 class StreamWriter:
@@ -74,10 +79,14 @@ def create_id() -> str:
 
 async def create_ndjson_stream(
     on_start: Callable[[StreamWriter], Awaitable[None]],
+    usage_provider: Callable[[], dict[str, Any] | None] | None = None,
 ) -> AsyncIterator[str]:
     """
     创建 NDJSON 异步流生成器。
     每次产生一行 JSON 字符串（以换行符结尾）。
+
+    usage_provider: 可选的 token 用量提供者。若返回非空，会在 done chunk
+    之前插入一个 usage chunk（覆盖所有正常/回退结束路径）。
     """
     writer = StreamWriter()
     try:
@@ -88,5 +97,24 @@ async def create_ndjson_stream(
     finally:
         writer.close()
 
-    for chunk in writer.get_chunks():
+    chunks = writer.get_chunks()
+
+    # 在 done 之前注入 usage（_done 未发出时追加到末尾）
+    if usage_provider is not None:
+        try:
+            usage = usage_provider()
+        except Exception:
+            usage = None
+        if usage:
+            usage_chunk = create_usage_chunk(usage)
+            done_idx = next(
+                (i for i, c in enumerate(chunks) if c.get("type") == "done"),
+                None,
+            )
+            if done_idx is None:
+                chunks.append(usage_chunk)
+            else:
+                chunks.insert(done_idx, usage_chunk)
+
+    for chunk in chunks:
         yield json.dumps(chunk, ensure_ascii=False) + "\n"

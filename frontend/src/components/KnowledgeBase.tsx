@@ -59,6 +59,7 @@ const KnowledgeBase: React.FC<Props> = ({ sessionId }) => {
     const [title, setTitle] = useState('')
     const [textContent, setTextContent] = useState('')
     const [pickedFile, setPickedFile] = useState<File | null>(null)
+    const [filePath, setFilePath] = useState('')
     const [url, setUrl] = useState('')
     const [uploading, setUploading] = useState(false)
     const [uploadMsg, setUploadMsg] = useState<{ type: 'success' | 'error'; text: string } | null>(null)
@@ -137,9 +138,14 @@ const KnowledgeBase: React.FC<Props> = ({ sessionId }) => {
                 if (!textContent.trim()) { setUploadMsg({ type: 'error', text: '请输入文本内容' }); return }
                 body.text = textContent
             } else if (uploadMode === 'file') {
-                if (!pickedFile) { setUploadMsg({ type: 'error', text: '请选择本地文件' }); return }
-                body.fileName = pickedFile.name
-                body.fileBase64 = await readAsDataUrl(pickedFile)
+                if (pickedFile) {
+                    body.fileName = pickedFile.name
+                    body.fileBase64 = await readAsDataUrl(pickedFile)
+                } else if (filePath.trim()) {
+                    body.filePath = filePath
+                } else {
+                    setUploadMsg({ type: 'error', text: '请选择本地文件或输入文件路径' }); return
+                }
             } else if (uploadMode === 'url') {
                 if (!url.trim()) { setUploadMsg({ type: 'error', text: '请输入URL' }); return }
                 body.url = url
@@ -154,7 +160,7 @@ const KnowledgeBase: React.FC<Props> = ({ sessionId }) => {
                 setUploadMsg({ type: 'error', text: data.error || '上传失败' })
             } else {
                 setUploadMsg({ type: 'success', text: `上传成功: ${data.document.chunkCount} 个分块, ${data.document.charCount} 字` })
-                setTitle(''); setTextContent(''); setPickedFile(null); setUrl('')
+                setTitle(''); setTextContent(''); setPickedFile(null); setFilePath(''); setUrl('')
                 await loadDocuments()
             }
         } catch {
@@ -360,11 +366,26 @@ const KnowledgeBase: React.FC<Props> = ({ sessionId }) => {
                                 <div className="kb-file-picked">
                                     📄 {pickedFile.name}
                                     <span className="kb-file-size">({(pickedFile.size / 1024).toFixed(1)} KB)</span>
+                                    <button
+                                        className="kb-btn-link"
+                                        onClick={() => setPickedFile(null)}
+                                        style={{ marginLeft: '0.5rem', fontSize: '0.6875rem' }}
+                                    >
+                                        ✕ 移除
+                                    </button>
                                 </div>
                             )}
                             <div className="kb-preview-formats">
                                 文件在浏览器本地加载后上传，支持 PDF / DOCX / XLSX / MD / TXT / HTML / CSV / JSON
                             </div>
+                            <input
+                                type="text"
+                                className="kb-input"
+                                placeholder="或手动输入服务器文件路径（如 c:\\docs\\manual.pdf）"
+                                value={filePath}
+                                onChange={e => setFilePath(e.target.value)}
+                                style={{ marginTop: '0.5rem' }}
+                            />
                         </div>
                     )}
                     {uploadMode === 'url' && (

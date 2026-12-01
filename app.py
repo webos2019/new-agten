@@ -42,6 +42,9 @@ if os.path.isdir(static_dir):
 
 chat_service = create_chat_service()
 
+# Drawcast 白板视频输出目录
+DRAWCAST_DIR = os.path.join(os.path.dirname(__file__), "outputs", "drawcast")
+
 
 def get_client_ip(request: Request) -> str:
     """获取客户端 IP"""
@@ -77,6 +80,139 @@ async def react_assets(filepath: str):
     if os.path.isfile(file_path):
         return FileResponse(file_path)
     return JSONResponse({"error": "not found"}, status_code=404)
+
+
+@app.get("/api/video/drawcast/{run_id}/{filename}")
+async def drawcast_video(run_id: str, filename: str):
+    """提供 drawcast 生成的白板视频"""
+    import re
+    if not re.fullmatch(r"[a-f0-9]{8}", run_id):
+        return JSONResponse({"error": "invalid run id"}, status_code=400)
+    if not re.fullmatch(r"[\w\-]+\.mp4", filename):
+        return JSONResponse({"error": "invalid filename"}, status_code=400)
+
+    file_path = os.path.join(DRAWCAST_DIR, run_id, filename)
+    # 防目录穿越
+    real_path = os.path.realpath(file_path)
+    real_base = os.path.realpath(DRAWCAST_DIR)
+    if not real_path.startswith(real_base + os.sep):
+        return JSONResponse({"error": "forbidden"}, status_code=403)
+    if not os.path.isfile(real_path):
+        return JSONResponse({"error": "video not found"}, status_code=404)
+    return FileResponse(real_path, media_type="video/mp4")
+
+
+@app.get("/api/drawcast/{run_id}/{filename}")
+async def drawcast_image(run_id: str, filename: str):
+    """提供 drawcast 生成的预览图等静态产物 (sheet.png 等)"""
+    import re
+    if not re.fullmatch(r"[a-f0-9]{8}", run_id):
+        return JSONResponse({"error": "invalid run id"}, status_code=400)
+    if not re.fullmatch(r"[\w\-]+\.(png|jpg|jpeg)", filename):
+        return JSONResponse({"error": "invalid filename"}, status_code=400)
+
+    file_path = os.path.join(DRAWCAST_DIR, run_id, filename)
+    # 防目录穿越
+    real_path = os.path.realpath(file_path)
+    real_base = os.path.realpath(DRAWCAST_DIR)
+    if not real_path.startswith(real_base + os.sep):
+        return JSONResponse({"error": "forbidden"}, status_code=403)
+    if not os.path.isfile(real_path):
+        return JSONResponse({"error": "image not found"}, status_code=404)
+    return FileResponse(real_path, media_type="image/png")
+
+
+@app.post("/api/demo")
+async def demo_stream():
+    """模拟推理链路 NDJSON 流 — 无需 API Key，用于验证前端链路可视化"""
+    import asyncio
+
+    chunks = [
+        {"type": "start", "messageId": "demo-001"},
+        # 用户消息由前端自行添加，这里只发 assistant 侧的 blocks
+        {"type": "reasoning", "content": "用户问北京天气，我需要调用 get_weather 工具查询北京实时天气。"},
+        {"type": "tool_call", "toolCallId": "tc1", "toolName": "get_weather", "toolArgs": {"city": "北京"}},
+        {"type": "tool_result", "toolCallId": "tc1", "toolName": "get_weather",
+         "toolResult": '{"city":"北京","weather":"晴","temperature":22,"humidity":45}', "isValid": True},
+        {"type": "reasoning", "content": "拿到天气数据了，北京今天晴天 22°C，湿度 45%。可以给用户一个简洁的回答。"},
+        {"type": "text", "content": "北京今天**晴天**，气温 **22°C**，湿度 45%。适合户外活动，建议穿薄外套。"},
+        {"type": "done"},
+    ]
+
+    async def stream():
+        for chunk in chunks:
+            yield (json.dumps(chunk, ensure_ascii=False) + "\n").encode("utf-8")
+            await asyncio.sleep(0.6)
+
+    return StreamingResponse(stream(), media_type="application/x-ndjson")
+
+
+@app.post("/api/demo/viz")
+async def demo_viz_stream():
+    """模拟带可视化脚本的回复 NDJSON 流 — 无需 API Key，用于验证对话可视化"""
+    import asyncio
+
+    text = (
+        "DNS（域名系统）就像互联网的电话簿，把网址翻译成服务器地址。\n\n"
+        "下面用一张图看看它的工作过程：\n\n"
+        "```viz\n"
+        + json.dumps({
+            "viz": 1,
+            "kind": "flow",
+            "title": "DNS 工作原理",
+            "steps": [
+                {
+                    "say": "第一步：用户在浏览器输入网址",
+                    "nodes": [
+                        {"id": "user", "label": "用户", "type": "box", "col": 0, "row": 0, "color": "gray"},
+                        {"id": "browser", "label": "浏览器", "type": "box", "col": 1, "row": 0, "color": "blue"},
+                    ],
+                },
+                {
+                    "say": "浏览器向 DNS 服务器发起查询：这个域名对应哪个 IP？",
+                    "nodes": [
+                        {"id": "dns", "label": "DNS 服务器", "type": "ellipse", "col": 2, "row": 0, "color": "teal"},
+                    ],
+                    "edges": [
+                        {"from": "browser", "to": "dns", "label": "查询域名", "send": True},
+                    ],
+                    "highlight": ["dns"],
+                },
+                {
+                    "say": "DNS 服务器查到记录，返回对应的 IP 地址",
+                    "edges": [
+                        {"from": "dns", "to": "browser", "label": "返回 IP", "send": True, "color": "green"},
+                    ],
+                    "highlight": ["browser"],
+                },
+                {
+                    "say": "浏览器拿到 IP，就能连接到目标网站了",
+                    "nodes": [
+                        {"id": "site", "label": "目标网站", "type": "box", "col": 3, "row": 0, "color": "violet"},
+                    ],
+                    "edges": [
+                        {"from": "browser", "to": "site", "label": "访问", "send": True},
+                    ],
+                    "highlight": ["site"],
+                },
+            ],
+        }, ensure_ascii=False)
+        + "\n```\n\n"
+        "简单说：**输入网址 → 查询 DNS → 拿到 IP → 连接网站**，整个过程通常只需几毫秒。"
+    )
+
+    chunks = [
+        {"type": "start", "messageId": "demo-viz-001"},
+        {"type": "text", "content": text},
+        {"type": "done"},
+    ]
+
+    async def stream():
+        for chunk in chunks:
+            yield (json.dumps(chunk, ensure_ascii=False) + "\n").encode("utf-8")
+            await asyncio.sleep(0.3)
+
+    return StreamingResponse(stream(), media_type="application/x-ndjson")
 
 
 class ChatRequest(BaseModel):

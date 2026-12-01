@@ -161,6 +161,11 @@ def create_recovery_fallback_chunk(
     }
 
 
+def create_usage_chunk(usage: dict[str, Any]) -> dict[str, Any]:
+    """Token 用量 chunk - 在 done 之前发出，携带本回合 API 累计用量"""
+    return {"type": "usage", **usage}
+
+
 def create_done_chunk() -> dict[str, Any]:
     return {"type": "done"}
 

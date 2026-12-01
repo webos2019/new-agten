@@ -8,6 +8,7 @@ import KnowledgeBase from './components/KnowledgeBase'
 import KbQA from './components/KbQA'
 import VoiceChat from './components/VoiceChat'
 import RagEval from './components/RagEval'
+import ReasoningTrace from './components/ReasoningTrace'
 import { useChat } from './hooks/useChat'
 import { useConversations } from './hooks/useConversations'
 import { useInputHistory } from './hooks/useInputHistory'
@@ -177,7 +178,19 @@ export default function App() {
                     view={view}
                     onSetView={setView}
                 />
-                {view === 'kb' ? (
+                {view === 'trace' ? (
+                    <div className="flex-1 overflow-auto trace-view-container">
+                        <ErrorBoundary>
+                            <ReasoningTrace
+                                messages={chat.messages}
+                                isStreaming={chat.isStreaming}
+                                streamingBlocks={chat.streamingBlocks}
+                                streamingText={chat.streamingText}
+                                onDemo={chat.demoStream}
+                            />
+                        </ErrorBoundary>
+                    </div>
+                ) : view === 'kb' ? (
                     <div className="flex-1 overflow-auto kb-view-container">
                         <ErrorBoundary><KnowledgeBase sessionId={conversations.sessionId} /></ErrorBoundary>
                     </div>
@@ -202,6 +215,7 @@ export default function App() {
                             streamingBlocks={chat.streamingBlocks}
                             error={chat.error}
                             mode={mode}
+                            onSendText={(t) => handleSend(t, null)}
                         />
                         <Footer
                             isStreaming={chat.isStreaming}
@@ -214,6 +228,9 @@ export default function App() {
                             onFileRemove={handleFileRemove}
                             uploadedFiles={uploadedFiles}
                             onCancel={chat.cancelStream}
+                            onDemo={chat.demoStream}
+                            onVizDemo={chat.demoVizStream}
+                            tokenUsage={chat.tokenUsage}
                         />
                     </>
                 )}

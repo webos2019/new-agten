@@ -9,6 +9,7 @@ from .get_weather import register as register_get_weather
 from .web_browse import register as register_web_browse
 from .local_text_read import register as register_local_text_read
 from .list_files import register as register_list_files
+from .drawcast import register as register_drawcast
 
 from tool_registry import tool_registry
 from skill_registry import skill_registry, SkillMeta
@@ -26,6 +27,7 @@ def register_all_tools():
     register_web_browse()
     register_local_text_read()
     register_list_files()
+    register_drawcast()
 
     # 注册技能
     skill_registry.register(SkillMeta(
@@ -59,6 +61,24 @@ def register_all_tools():
         routing_hints=["文件", "读取", "浏览", "查看", "内容"],
         tags=["reader", "file", "web", "information"],
         fallback_policy="skip-capability",
+    ))
+
+    skill_registry.register(SkillMeta(
+        id="video-skill",
+        name="白板视频",
+        description="生成带旁白的白板讲解视频（drawcast 动画）",
+        system_prompt=(
+            "你是白板视频导演，擅长把概念、算法和流程编排成边画边讲的白板动画。"
+            "当用户要求制作讲解视频、动画演示或画板视频时，使用 drawcast 工具："
+            "把主题拆成 8-14 个步骤，每步一句旁白配一个绘图动作。"
+            "生成完成后告知用户视频已就绪，并简要说明视频内容结构。"
+        ),
+        tool_names=["drawcast"],
+        output_policy="creative",
+        result_policy="tool-first",
+        routing_hints=["视频", "画板", "动画", "讲解视频", "演示", "drawcast"],
+        tags=["video", "drawcast", "media", "animation"],
+        fallback_policy="direct-answer",
     ))
 
 

@@ -1,7 +1,10 @@
-import React, { useState, useCallback, useRef, useEffect } from 'react'
+import React, { useState, useCallback, useRef, useEffect, useMemo } from 'react'
 import { HighlightedMarkdown } from './markdown/HighlightedMarkdown'
 import { latexToSpeechText, latexToUnicodeMath } from '../lib/mathText'
 import { collapseRepeatedParagraphs } from '../lib/repeatCollapse'
+import { splitViz } from '../lib/vizScript'
+import VizBoard from './VizBoard'
+import { WelcomeDoodle, MicDoodle } from './VoiceDoodle'
 
 // ─── Types ────────────────────────────────────────────
 
@@ -104,6 +107,47 @@ export function createVoiceReplyTracker() {
         live(): string { return cleanVoiceReply(current) },
         finish(): string { seal(); return lastNonEmpty },
     }
+}
+
+// ─── 回复渲染：文本 + 手绘白板图 ─────────────────────────
+// 与对话页一致：回复里的 ```viz 脚本交给 VizBoard 画成手绘动画，
+// 其余段落继续走 Markdown（数学符号转 Unicode 便于朗读场景阅读）。
+// 语音页的白板出现即自动播放（AI 边念边画），所以传 autoPlay。
+
+/** 流式期间末尾往往是没闭合的 ```viz：把那半截脚本从正文里摘掉，别让 JSON 糊在气泡里 */
+function stripOpenVizFence(text: string): string {
+    const i = text.lastIndexOf('```viz')
+    if (i === -1) return text
+    // 从最后一个 ```viz 开始，后面再没有闭合围栏 → 视为未完成，整段砍掉
+    if (text.indexOf('```', i + 6) !== -1) return text
+    return text.slice(0, i)
+}
+
+const VoiceAnswerContent: React.FC<{ content: string; autoPlay?: boolean }> = ({ content, autoPlay = false }) => {
+    const { segments } = useMemo(() => splitViz(stripOpenVizFence(content || '')), [content])
+    if (segments.length === 0) return null
+
+    // 纯文本（最常见路径）保持原渲染，不额外包一层
+    if (segments.every(seg => seg.kind === 'text')) {
+        return <HighlightedMarkdown content={latexToUnicodeMath(stripOpenVizFence(content))} />
+    }
+
+    return (
+        <>
+            {segments.map((seg, i) => {
+                if (seg.kind === 'viz') {
+                    return <VizBoard key={'viz-' + i} script={seg.script} autoPlay={autoPlay} />
+                }
+                const text = (seg.text || '').trim()
+                if (!text) return null
+                return <HighlightedMarkdown key={'txt-' + i} content={latexToUnicodeMath(text)} />
+            })}
+            {/* 流式期间末尾是未闭合的 ```viz：给个提示，避免以为卡住 */}
+            {/```viz\s*$/.test(content || '') && (
+                <div className="viz-pending">🎨 正在绘制可视化…</div>
+            )}
+        </>
+    )
 }
 
 // ─── Component ─────────────────────────────────────────
@@ -421,10 +465,68 @@ const VoiceChat: React.FC<VoiceChatProps> = ({ sessionId }) => {
     // ⚠️ 必须放在 sendMsg 定义之后，否则 const TDZ 报错
     useEffect(() => { sendMsgRef.current = sendMsg }, [sendMsg])
 
+    // ─── 演示：不开口也能看白板动画（复用后端 /api/demo/viz，不消耗模型额度）───
+    const runDemo = useCallback(async () => {
+        if (thinking) return
+        const now = new Date().toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })
+        setMessages(prev => [
+            ...prev,
+            { role: 'user', content: '用流程图讲讲 DNS 是怎么工作的', timestamp: now },
+            { role: 'assistant', content: '', timestamp: now, loading: true },
+        ])
+        setThinking(true)
+        try {
+            const resp = await fetch('/api/demo/viz', { method: 'POST' })
+            const reader = resp.body?.getReader()
+            if (!reader) return
+            const decoder = new TextDecoder()
+            let buffer = ''
+            let acc = ''
+            while (true) {
+                const { done, value } = await reader.read()
+                if (done) break
+                buffer += decoder.decode(value, { stream: true })
+                const lines = buffer.split('\n')
+                buffer = lines.pop() || ''
+                for (const line of lines) {
+                    if (!line.trim()) continue
+                    let data: any
+                    try { data = JSON.parse(line) } catch { continue }
+                    if (data.type === 'text' && data.content) {
+                        acc += data.content
+                        const shown = acc
+                        setMessages(prev => prev.map((m, i) =>
+                            i === prev.length - 1 ? { ...m, content: shown, loading: shown === '' } : m
+                        ))
+                    } else if (data.type === 'done' || data.type === 'end') {
+                        setMessages(prev => prev.map((m, i) =>
+                            i === prev.length - 1
+                                ? { ...m, content: acc || '(空回复)', loading: false }
+                                : m
+                        ))
+                    }
+                }
+            }
+            setMessages(prev => prev.map((m, i) =>
+                i === prev.length - 1 ? { ...m, loading: false } : m
+            ))
+        } catch (e) {
+            setMessages(prev => prev.map((m, i) =>
+                i === prev.length - 1
+                    ? { ...m, content: '❌ 演示失败: ' + (e as Error).message, loading: false }
+                    : m
+            ))
+        } finally {
+            setThinking(false)
+        }
+    }, [thinking])
+
     // ─── 语音合成 (TTS) ───
     const synthesize = useCallback(async (text: string, isRetry = false) => {
+        // ```viz 是给白板画的脚本，念出来是一串 JSON 噪音 —— 先整块剔除
+        const withoutViz = text.replace(/```viz[\s\S]*?```/gi, ' ')
         // 数学 LaTeX → 中文口语文本, 再去 markdown 标记
-        const spoken = latexToSpeechText(text)
+        const spoken = latexToSpeechText(withoutViz)
         const clean = spoken.replace(/```[\s\S]*?```/g, '代码块').replace(/[#*`_~\[\]]/g, '').trim()
         if (!clean) return
 
@@ -629,6 +731,15 @@ const VoiceChat: React.FC<VoiceChatProps> = ({ sessionId }) => {
                     <span>自动播报</span>
                 </label>
 
+                <button
+                    className="voicechat-demo-btn"
+                    onClick={runDemo}
+                    disabled={thinking}
+                    title="不消耗额度，直接看一次手绘白板动画"
+                >
+                    🎨 演示
+                </button>
+
                 {messages.length > 0 && (
                     <button
                         className="voicechat-new-conv-btn"
@@ -644,23 +755,32 @@ const VoiceChat: React.FC<VoiceChatProps> = ({ sessionId }) => {
             <div className="voicechat-messages">
                 {messages.length === 0 && (
                     <div className="voicechat-welcome">
-                        <div className="voicechat-welcome-icon">🎙️</div>
-                        <h2 className="voicechat-welcome-title">语音对话</h2>
+                        <div className="voicechat-welcome-doodle">
+                            <WelcomeDoodle />
+                        </div>
+                        <h2 className="voicechat-welcome-title hd-title">语音对话</h2>
                         <p className="voicechat-welcome-sub">
                             点击下方麦克风按钮开始说话，AI 回复后自动语音播报
                         </p>
+                        <p className="voicechat-welcome-sub-doodle">提问里带上「画个图」「用流程讲讲」，回复会边讲边画</p>
                         <div className="voicechat-welcome-hint">
                             {!srSupported && '⚠️ 当前浏览器不支持语音识别，可手动输入文字对话'}
                         </div>
                     </div>
                 )}
 
-                {messages.map((msg, i) => (
+                {messages.map((msg, i) => {
+                    // 正在流式生成的那条（最后一条 + 正在思考 + 已经有正文），给它挂流式光标
+                    const isStreamingMsg = msg.role === 'assistant'
+                        && i === messages.length - 1
+                        && thinking
+                        && !msg.loading
+                    return (
                     <div key={i} className={`voicechat-msg ${msg.role}`}>
                         <div className="voicechat-msg-avatar">
                             {msg.role === 'user' ? '👤' : '🤖'}
                         </div>
-                        <div className="voicechat-msg-bubble">
+                        <div className={`voicechat-msg-bubble${isStreamingMsg ? ' streaming' : ''}`}>
                             {msg.loading ? (
                                 <span className="voicechat-typing">
                                     <span className="dot" /> <span className="dot" /> <span className="dot" />
@@ -668,9 +788,12 @@ const VoiceChat: React.FC<VoiceChatProps> = ({ sessionId }) => {
                             ) : (
                                 <>
                                     <div className="voicechat-msg-text text-block">
-                                        <HighlightedMarkdown
-                                            content={msg.role === 'assistant' ? latexToUnicodeMath(msg.content || '') : (msg.content || '')}
-                                        />
+                                        {msg.role === 'assistant'
+                                            ? <VoiceAnswerContent
+                                                content={msg.content || ''}
+                                                autoPlay={i === messages.length - 1}
+                                            />
+                                            : (msg.content || '')}
                                     </div>
                                     <div className="voicechat-msg-footer">
                                         <span className="voicechat-msg-time">{msg.timestamp}</span>
@@ -688,7 +811,8 @@ const VoiceChat: React.FC<VoiceChatProps> = ({ sessionId }) => {
                             )}
                         </div>
                     </div>
-                ))}
+                    )
+                })}
 
                 {/* 语音识别中间结果 */}
                 {interimText && (
@@ -728,7 +852,9 @@ const VoiceChat: React.FC<VoiceChatProps> = ({ sessionId }) => {
                     </button>
                 ) : null}
 
-                <button
+                <div className="voicechat-mic-wrap">
+                  <MicDoodle active={listening || speaking} />
+                  <button
                     className={`voicechat-mic-btn ${listening ? 'listening' : ''} ${!srSupported ? 'disabled' : ''}`}
                     onClick={toggleListen}
                     disabled={!srSupported}
@@ -745,7 +871,8 @@ const VoiceChat: React.FC<VoiceChatProps> = ({ sessionId }) => {
                         <path d="M12 14c1.66 0 3-1.34 3-3V5c0-1.66-1.34-3-3-3S9 3.34 9 5v6c0 1.66 1.34 3 3 3z"/>
                         <path d="M17 11c0 2.76-2.24 5-5 5s-5-2.24-5-5H5c0 3.53 2.61 6.43 6 6.92V21h2v-3.08c3.39-.49 6-3.39 6-6.92h-2z"/>
                     </svg>
-                </button>
+                  </button>
+                </div>
             </div>
 
             {/* ─── TTS 错误提示 ─── */}

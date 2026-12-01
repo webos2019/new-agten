@@ -1,6 +1,7 @@
 """知识库 API - 文档上传、预览、搜索、受控问答、统计、录入"""
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
+from typing import Any
 import os
 import re
 
@@ -182,7 +183,7 @@ async def kb_upload(request: Request):
         if url.lower().endswith(".pdf"):
             source_type = "pdf"
     else:
-        return JSONResponse({"error": "需要提供 text / filePath / url 之一"}, status_code=400)
+        return JSONResponse({"error": "需要提供 text / filePath / url / fileBase64 之一"}, status_code=400)
 
     if not text or not text.strip():
         return JSONResponse({"error": "文档内容为空"}, status_code=400)

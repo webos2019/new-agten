@@ -1,6 +1,8 @@
 import React, { useEffect, useRef } from 'react'
 import type { ChatMessage, ChatBlock } from '../types'
 import { useChatAutoScroll } from '../hooks/useChatAutoScroll'
+import { splitViz } from '../lib/vizScript'
+import VizBoard from './VizBoard'
 
 interface Props {
     messages: ChatMessage[]
@@ -9,6 +11,7 @@ interface Props {
     streamingBlocks: ChatBlock[]
     error: string | null
     mode: string
+    onSendText?: (text: string) => void
 }
 
 // ─── Markdown render ─────────────────────────────────
@@ -52,8 +55,64 @@ function escapeHtml(text: string): string {
     return div.innerHTML
 }
 
+// ─── Text with inline viz blocks ─────────────────────
+// 把回复里的 ```viz ... ``` 代码块渲染成手绘白板图，其余仍是 Markdown。
+// 流式输出时未闭合的代码块不会被识别，显示完整后自动成图。
+function renderTextWithViz(content: string, streaming: boolean): React.ReactNode {
+    const { segments } = splitViz(content || '')
+    if (segments.length === 0) return null
+    const nodes: React.ReactNode[] = []
+    segments.forEach((seg, i) => {
+        if (seg.kind === 'viz') {
+            nodes.push(<VizBoard key={'viz-' + i} script={seg.script} />)
+        } else if (seg.text.trim()) {
+            nodes.push(
+                <div key={'txt-' + i} className="text-block" dangerouslySetInnerHTML={{ __html: renderMarkdown(seg.text) }} />
+            )
+        }
+    })
+    // 流式期间：末尾若有未闭合的 ```viz，给个提示，避免用户以为卡住
+    if (streaming && /```viz\s*$/.test(content || '')) {
+        nodes.push(<div key="viz-pending" className="viz-pending">🎨 正在绘制可视化…</div>)
+    }
+    return <>{nodes}</>
+}
+
+// ─── Drawcast 预览确认卡片 ─────────────────────────────
+function DrawcastPreviewCard(props: {
+    previewUrl: string
+    warnings: string
+    steps: number
+    onConfirm: () => void
+    onAdjust: () => void
+    disabled?: boolean
+}) {
+    return (
+        <div className="tool-result-block drawcast-preview-block">
+            <div className="tool-result-header flex items-center justify-between">
+                <span className="tool-result-label">🎨 白板布局预览</span>
+                <span className="tool-result-badge success">{props.steps} 步</span>
+            </div>
+            <div className="drawcast-preview-img-wrap">
+                <img className="drawcast-preview-img" src={props.previewUrl} alt="白板布局预览" />
+            </div>
+            {props.warnings && (
+                <pre className="drawcast-preview-warnings">{props.warnings}</pre>
+            )}
+            <div className="drawcast-preview-actions">
+                <button className="drawcast-btn drawcast-btn-confirm" onClick={props.onConfirm} disabled={props.disabled}>
+                    确认开画
+                </button>
+                <button className="drawcast-btn drawcast-btn-adjust" onClick={props.onAdjust} disabled={props.disabled}>
+                    让 AI 调整布局
+                </button>
+            </div>
+        </div>
+    )
+}
+
 // ─── Structured block render ─────────────────────────
-function renderBlock(block: ChatBlock, key: number): React.ReactNode {
+function renderBlock(block: ChatBlock, key: number, streaming = false, onSendText?: (t: string) => void): React.ReactNode {
     switch (block.type) {
         case 'reasoning':
             return (
@@ -85,11 +144,41 @@ function renderBlock(block: ChatBlock, key: number): React.ReactNode {
             let displayResult = block.toolResult || ''
             let isError = false
             let weatherData: any = null
+            let videoUrl: string | null = null
+            let drawcastPreview: any = null
             try {
                 const parsed = JSON.parse(displayResult)
                 if (parsed.error) { displayResult = parsed.error; isError = true }
                 else if (parsed.city && parsed.temperature !== undefined) weatherData = parsed
+                else if (parsed.video) videoUrl = parsed.video
+                else if (parsed.stage === 'preview' && parsed.preview) drawcastPreview = parsed
             } catch { /* not JSON */ }
+
+            if (drawcastPreview) {
+                return (
+                    <DrawcastPreviewCard
+                        key={key}
+                        previewUrl={drawcastPreview.preview}
+                        warnings={drawcastPreview.warnings || ''}
+                        steps={drawcastPreview.steps || 0}
+                        disabled={streaming}
+                        onConfirm={() => onSendText?.('✅ 布局没问题，按这个脚本开画（把 scriptPath 原样传回 drawcast 工具即可）')}
+                        onAdjust={() => onSendText?.('布局有问题，请调整元素坐标和重叠后重新生成预览')}
+                    />
+                )
+            }
+
+            if (videoUrl) {
+                return (
+                    <div key={key} className="tool-result-block" style={{ borderColor: '#bbf7d0', background: 'rgba(240,253,244,0.5)' }}>
+                        <div className="tool-result-header flex items-center justify-between">
+                            <span className="tool-result-label" style={{ color: '#22c55e' }}>🎬 白板视频</span>
+                            <span className="tool-result-badge success">✓ 已生成</span>
+                        </div>
+                        <video className="drawcast-video" src={videoUrl} controls autoPlay muted loop preload="metadata" />
+                    </div>
+                )
+            }
 
             if (weatherData) {
                 const rows: React.ReactNode[] = []
@@ -180,14 +269,14 @@ function renderBlock(block: ChatBlock, key: number): React.ReactNode {
             )
         }
         case 'text':
-            return <div key={key} className="text-block" dangerouslySetInnerHTML={{ __html: renderMarkdown(block.content || '') }} />
+            return <div key={key}>{renderTextWithViz(block.content || '', streaming)}</div>
         default:
             return null
     }
 }
 
 // ─── Message render ───────────────────────────────────
-function renderMessage(msg: ChatMessage, isStreaming: boolean, sText: string | undefined, sBlocks: ChatBlock[] | undefined): React.ReactNode {
+function renderMessage(msg: ChatMessage, isStreaming: boolean, sText: string | undefined, sBlocks: ChatBlock[] | undefined, onSendText?: (t: string) => void): React.ReactNode {
     const isUser = msg.role === 'user'
     if (msg.role === 'system') return null
 
@@ -217,9 +306,9 @@ function renderMessage(msg: ChatMessage, isStreaming: boolean, sText: string | u
     } else {
         let inner: React.ReactNode
         if (allBlocks.length > 0) {
-            inner = allBlocks.map((b, i) => renderBlock(b, i))
+            inner = allBlocks.map((b, i) => renderBlock(b, i, isStreaming, onSendText))
         } else {
-            inner = <div className="text-block" dangerouslySetInnerHTML={{ __html: renderMarkdown(textContent || '') }} />
+            inner = renderTextWithViz(textContent || '', isStreaming)
         }
         if (isStreaming) {
             inner = <>{inner}<span className="streaming-cursor" /></>
@@ -238,7 +327,7 @@ function renderMessage(msg: ChatMessage, isStreaming: boolean, sText: string | u
 }
 
 // ─── ChatBody ─────────────────────────────────────────
-const ChatBody: React.FC<Props> = ({ messages, isStreaming, streamingText, streamingBlocks, error, mode }) => {
+const ChatBody: React.FC<Props> = ({ messages, isStreaming, streamingText, streamingBlocks, error, mode, onSendText }) => {
     const isEmpty = messages.length === 0 && !isStreaming
 
     const { scrollContainerRef, showScrollToBottom, bottomSpacing, scrollToBottom } = useChatAutoScroll({
@@ -302,10 +391,11 @@ const ChatBody: React.FC<Props> = ({ messages, isStreaming, streamingText, strea
         )
     }
 
-    let lastAssistantIndex = -1
-    for (let i = messages.length - 1; i >= 0; i--) {
-        if (messages[i].role === 'assistant') { lastAssistantIndex = i; break }
-    }
+    // 流式光标必须挂在提问「下方」的新回复上。
+    // 流式期间 assistant 尚未 push（流结束才加入），末尾仍是 user——
+    // 若从后往前找任意 assistant，会误挂到提问上方那条旧回复。
+    const lastMsg = messages[messages.length - 1]
+    const lastAssistantIndex = lastMsg && lastMsg.role === 'assistant' ? messages.length - 1 : -1
 
     return (
         <>
@@ -315,9 +405,9 @@ const ChatBody: React.FC<Props> = ({ messages, isStreaming, streamingText, strea
                     {messages.map((msg, i) => {
                         const isLastAssistant = i === lastAssistantIndex && msg.role === 'assistant'
                         const showStreaming = isStreaming && isLastAssistant
-                        return renderMessage(msg, showStreaming, showStreaming ? streamingText : undefined, showStreaming ? streamingBlocks : undefined)
+                        return renderMessage(msg, showStreaming, showStreaming ? streamingText : undefined, showStreaming ? streamingBlocks : undefined, onSendText)
                     })}
-                    {isStreaming && lastAssistantIndex < 0 && renderMessage({ role: 'assistant', content: '' }, true, streamingText, streamingBlocks)}
+                    {isStreaming && lastAssistantIndex < 0 && renderMessage({ role: 'assistant', content: '' }, true, streamingText, streamingBlocks, onSendText)}
                     {error && (
                         <div className="error-container">
                             <div className="error-content flex items-start gap-3">

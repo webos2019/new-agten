@@ -24,6 +24,7 @@ KnowledgeBase — 知识库向量存储 + 文档分块 + 语义搜索
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import time
@@ -479,11 +480,15 @@ class KnowledgeBaseStore:
         namespace: str,
         queries: list[str],
         limit: int = MAX_SEARCH_RESULTS,
+        title_filter: str = "",
     ) -> list[KnowledgeSearchResult]:
         """
         多查询混合语义搜索: 向量召回 + 关键词召回加权融合。
 
         - queries: [原始问题, 变体1, ...] (kb_qa 的 LLM 查询扩展产出)
+        - title_filter: 文档标题子串过滤 (自查询元数据过滤的轻量实现,
+          规则抽取见 kb_qa._extract_title_filter); 匹配不到任何文档时返回空,
+          由调用方决定是否回退全库检索
         - 向量召回: 每个查询独立 Chroma HNSW ANN, 同一分块取各查询最大分
         - 关键词召回: 每个查询独立分词打分, 同样取最大分
         - 两路候选按 HYBRID_ALPHA 加权融合, 融合分 >= FUSED_THRESHOLD 才返回
@@ -507,6 +512,15 @@ class KnowledgeBaseStore:
             return []
 
         docs = self._get_docs_namespace(namespace)
+
+        # ── 元数据过滤: 标题子串匹配的文档才进入候选 ──
+        allowed_doc_ids: set[str] | None = None
+        if title_filter:
+            tf = title_filter.strip().lower()
+            allowed_doc_ids = {
+                d.doc_id for d in docs.values()
+                if tf in (d.title or "").lower()
+            }
         vector_scores: dict[str, float] = {}
 
         # ── 路线 1: 向量召回 (每查询独立 ANN, 同块取最大分) ──
@@ -552,6 +566,8 @@ class KnowledgeBaseStore:
         fused: list[tuple[KnowledgeChunk, float]] = []
         for cid, chunk in ns.items():
             if cid not in candidate_ids:
+                continue
+            if allowed_doc_ids is not None and chunk.doc_id not in allowed_doc_ids:
                 continue
             fused_score = (
                 HYBRID_ALPHA * vector_scores.get(cid, 0.0)
@@ -691,6 +707,25 @@ class KnowledgeBaseStore:
             "documents": len(docs),
             "chunks": len(ns),
         }
+
+    def get_fingerprint(self, namespace: str) -> str:
+        """知识库内容指纹 (答案缓存用)。
+
+        取文档级元数据摘要 (doc_id + 分块数 + 字数 + 创建时间), 排序后哈希:
+        - 新增/删除文档 → doc_id 集合变化, 指纹变化
+        - 同量替换 (删一篇 3 块再传一篇 3 块, 计数完全不变) → doc_id 变化, 指纹同样变化
+          (旧实现只取 (文档数, 分块数), 这种情况会误命中过期答案)
+        - 仅遍历文档 (O(#docs)), 不扫分块, 缓存命中路径开销可忽略
+
+        注意: 此指纹只是"库变了没"的快速判定, 不做内容级校验。
+        """
+        docs = self._get_docs_namespace(namespace)
+        parts = sorted(
+            f"{d.doc_id}|{d.chunk_count}|{d.char_count}|{round(d.created_at, 3)}"
+            for d in docs.values()
+        )
+        raw = "\x1f".join(parts)
+        return hashlib.sha1(raw.encode("utf-8")).hexdigest()
 
 
 # ─── 全局单例 ──────────────────────────────────────────

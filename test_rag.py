@@ -411,6 +411,246 @@ def test_hyde_gate():
         fail("关闭状态下 _hyde_passage 返回空段落", f"实际 {got}")
 
 
+def test_title_filter():
+    section("单元测试: 元数据过滤 (标题规则抽取 + search_multi 过滤)")
+
+    from kb_qa import _extract_title_filter
+
+    cases = [
+        ("《新型基础设施》里说了什么", "新型基础设施", "书名号"),
+        ("标题包含奖金的文档里怎么写", "奖金", "标题包含X"),
+        ("来自部署指南的文档讲了什么", "部署指南", "来自X的文档"),
+        ("知识库里主要讲了什么内容?", "", "无标题意图"),
+        ("标题包含", "", "模式残缺不误匹配"),
+    ]
+    for q, expected, label in cases:
+        got = _extract_title_filter(q)
+        if got == expected:
+            ok(f"标题抽取: {label}", f"{got!r}")
+        else:
+            fail(f"标题抽取: {label}", f"期望 {expected!r}, 实际 {got!r}")
+
+    # search_multi title_filter: 同一查询, 不同标题过滤
+    from knowledge_base import KnowledgeBaseStore, KnowledgeChunk, KnowledgeDocument
+
+    store = KnowledgeBaseStore(persistence=None, chroma=None)
+    ns = "kb:test-title-filter"
+    chunks = store._get_chunks_namespace(ns)
+    docs = store._get_docs_namespace(ns)
+
+    docs["d_a"] = KnowledgeDocument(
+        doc_id="d_a", title="2024奖金方案", source_type="text", source_path="",
+    )
+    docs["d_b"] = KnowledgeDocument(
+        doc_id="d_b", title="2025奖金方案", source_type="text", source_path="",
+    )
+    chunks["c_a"] = KnowledgeChunk(
+        chunk_id="c_a", doc_id="d_a", chunk_index=0,
+        text="奖金发放标准为一等奖八万元, 二等奖五万元。",
+    )
+    chunks["c_b"] = KnowledgeChunk(
+        chunk_id="c_b", doc_id="d_b", chunk_index=0,
+        text="奖金发放标准调整为一等奖十万元, 二等奖六万元。",
+    )
+
+    async def run():
+        q = "奖金发放标准是什么"
+        return (
+            await store.search_multi(ns, [q], limit=5, title_filter="2025"),
+            await store.search_multi(ns, [q], limit=5, title_filter="不存在的标题"),
+            await store.search_multi(ns, [q], limit=5),
+        )
+
+    filtered, none_hit, no_filter = asyncio.run(run())
+
+    if filtered and all(r.chunk.doc_id == "d_b" for r in filtered):
+        ok("title_filter 只返回标题匹配的文档", f"{[r.chunk.chunk_id for r in filtered]}")
+    else:
+        fail("title_filter 只返回标题匹配的文档", f"实际 {[r.chunk.chunk_id for r in filtered]}")
+
+    if none_hit == []:
+        ok("title_filter 无匹配文档返回空 (由调用方回退)")
+    else:
+        fail("title_filter 无匹配文档返回空", f"实际 {[(r.chunk.chunk_id, r.score) for r in none_hit]}")
+
+    if no_filter and {r.chunk.doc_id for r in no_filter} >= {"d_a", "d_b"} - set():
+        hit = {r.chunk.doc_id for r in no_filter}
+        if hit == {"d_a", "d_b"}:
+            ok("无过滤时两文档均召回", f"{sorted(hit)}")
+        else:
+            ok("无过滤时正常检索", f"命中 {sorted(hit)}")
+    else:
+        fail("无过滤时正常检索", f"实际 {[(r.chunk.chunk_id, round(r.score, 3)) for r in no_filter]}")
+
+
+def test_qa_cache():
+    section("单元测试: 答案缓存 (指纹验证 LRU + TTL)")
+    import kb_qa
+
+    kb_qa._QA_CACHE.clear()
+    r = kb_qa.QAResult(answer="测试答案", grounded=True, reason="测试")
+    key = ("kb:test-cache-ns", "测试问题?", 5)
+    fp = "fp-aaaaaaaaaaaa"
+
+    kb_qa._qa_cache_put(key, fp, r)
+    got = kb_qa._qa_cache_get(key, fp)
+    if got is r:
+        ok("同指纹命中缓存")
+    else:
+        fail("同指纹命中缓存", f"实际 {got}")
+
+    got2 = kb_qa._qa_cache_get(key, "fp-bbbbbbbbbbbb")
+    if got2 is None:
+        ok("库指纹变化 → 缓存失效")
+    else:
+        fail("库指纹变化 → 缓存失效", f"实际 {got2}")
+
+    if kb_qa._qa_cache_get(key, fp) is None:
+        ok("失效条目已被移除")
+    else:
+        fail("失效条目已被移除", "指纹不匹配后条目仍残留")
+
+    # TTL 过期
+    kb_qa._qa_cache_put(key, fp, r)
+    ts, f2, res = kb_qa._QA_CACHE[key]
+    kb_qa._QA_CACHE[key] = (ts - kb_qa.QA_CACHE_TTL - 1, f2, res)
+    if kb_qa._qa_cache_get(key, fp) is None:
+        ok("TTL 过期 → 缓存失效")
+    else:
+        fail("TTL 过期 → 缓存失效")
+
+    # LRU 淘汰
+    kb_qa._QA_CACHE.clear()
+    for i in range(kb_qa.QA_CACHE_MAX + 2):
+        kb_qa._qa_cache_put((f"kb:ns{i}", "q", 5), "fp-x", r)
+    if len(kb_qa._QA_CACHE) <= kb_qa.QA_CACHE_MAX and ("kb:ns0", "q", 5) not in kb_qa._QA_CACHE:
+        ok("LRU 超量淘汰最旧条目", f"当前 {len(kb_qa._QA_CACHE)} 条")
+    else:
+        fail("LRU 超量淘汰最旧条目", f"当前 {len(kb_qa._QA_CACHE)} 条")
+
+    # ── get_fingerprint 回归: 数量不变但文档被同量替换, 旧实现 (仅计数) 会误命中 ──
+    from knowledge_base import KnowledgeBaseStore, KnowledgeChunk, KnowledgeDocument
+
+    store = KnowledgeBaseStore(persistence=None, chroma=None)
+    ns = "kb:test-fingerprint"
+    docs = store._get_docs_namespace(ns)
+    chunks = store._get_chunks_namespace(ns)
+    docs["d1"] = KnowledgeDocument(
+        doc_id="d1", title="旧文档", source_type="text", source_path="",
+        chunk_count=2, char_count=100, created_at=1000.0,
+    )
+    chunks["c1"] = KnowledgeChunk(chunk_id="c1", doc_id="d1", chunk_index=0, text="旧内容一")
+    chunks["c2"] = KnowledgeChunk(chunk_id="c2", doc_id="d1", chunk_index=1, text="旧内容二")
+
+    fp_before = store.get_fingerprint(ns)
+    if fp_before == store.get_fingerprint(ns) and fp_before:
+        ok("同内容重复计算 → 指纹稳定", fp_before[:8])
+    else:
+        fail("同内容重复计算 → 指纹稳定", f"{fp_before!r}")
+
+    # 同量替换: 文档数/分块数/字数/创建时间全部不变, 只换 doc_id
+    docs.pop("d1")
+    docs["d2"] = KnowledgeDocument(
+        doc_id="d2", title="新文档", source_type="text", source_path="",
+        chunk_count=2, char_count=100, created_at=1000.0,
+    )
+    chunks["c1"].doc_id = "d2"
+    chunks["c2"].doc_id = "d2"
+    fp_after = store.get_fingerprint(ns)
+
+    stats = store.get_stats(ns)
+    if stats == {"documents": 1, "chunks": 2} and fp_after != fp_before:
+        ok("同量替换文档 → 指纹变化 (计数指纹会漏)")
+    else:
+        fail("同量替换文档 → 指纹变化 (计数指纹会漏)", f"stats={stats} fp 相同={fp_after == fp_before}")
+
+    # 清空后指纹再变
+    docs.clear()
+    chunks.clear()
+    if store.get_fingerprint(ns) not in (fp_before, fp_after):
+        ok("清空知识库 → 指纹再次变化")
+    else:
+        fail("清空知识库 → 指纹再次变化", "指纹未变化")
+
+
+def test_expand_cache():
+    section("单元测试: 查询扩展提速 (变体缓存 + 超时上限)")
+    import kb_qa
+
+    calls = {"n": 0}
+    last_kwargs: dict = {}
+
+    class _FakeMsg:
+        def __init__(self, content):
+            self.content = content
+
+    class _FakeChoice:
+        def __init__(self, content):
+            self.message = _FakeMsg(content)
+
+    class _FakeResp:
+        def __init__(self, content):
+            self.choices = [_FakeChoice(content)]
+
+    async def fake_chat_completion(messages, tools=None, temperature=0.1,
+                                   max_tokens=4096, timeout=None):
+        calls["n"] += 1
+        last_kwargs["timeout"] = timeout
+        return _FakeResp('{"variants": ["变体甲", "变体乙"]}')
+
+    async def failing_chat_completion(messages, tools=None, temperature=0.1,
+                                      max_tokens=4096, timeout=None):
+        calls["n"] += 1
+        raise RuntimeError("simulated timeout")
+
+    old_enabled = kb_qa.QUERY_EXPAND_ENABLED
+    old_fn = kb_qa.chat_completion
+    kb_qa.QUERY_EXPAND_ENABLED = True
+    kb_qa._EXPAND_CACHE.clear()
+    kb_qa.chat_completion = fake_chat_completion   # 打桩: 否则测试会真的打到 LLM
+    try:
+        q = "这是一个用于测试扩展缓存的问题"
+        v1, ms1 = asyncio.run(kb_qa._expand_query(q))
+        if v1 == ["变体甲", "变体乙"] and calls["n"] == 1:
+            ok("首次扩展走 LLM", f"variants={v1} ms={ms1:.1f}")
+        else:
+            fail("首次扩展走 LLM", f"variants={v1} calls={calls['n']}")
+
+        if last_kwargs.get("timeout") == kb_qa.EXPAND_TIMEOUT:
+            ok("扩展请求带超时上限", f"timeout={last_kwargs['timeout']}s")
+        else:
+            fail("扩展请求带超时上限", f"实际 {last_kwargs.get('timeout')!r}")
+
+        v2, ms2 = asyncio.run(kb_qa._expand_query(q))
+        if v2 == ["变体甲", "变体乙"] and calls["n"] == 1 and ms2 == 0.0:
+            ok("同问题第二次命中缓存 (跳过 LLM)", f"expandMs={ms2}")
+        else:
+            fail("同问题第二次命中缓存 (跳过 LLM)", f"variants={v2} calls={calls['n']} ms={ms2}")
+
+        # 缓存命中返回副本, 外部修改不污染缓存
+        v2.append("污染")
+        v3, _ = asyncio.run(kb_qa._expand_query(q))
+        if v3 == ["变体甲", "变体乙"]:
+            ok("缓存命中返回副本 (防污染)")
+        else:
+            fail("缓存命中返回副本 (防污染)", f"实际 {v3}")
+
+        # 失败不缓存: 每次都会重试 LLM
+        kb_qa.chat_completion = failing_chat_completion
+        q_fail = "另一个测试扩展失败的问题"
+        before = calls["n"]
+        v4, _ = asyncio.run(kb_qa._expand_query(q_fail))
+        v5, _ = asyncio.run(kb_qa._expand_query(q_fail))
+        if v4 == [] and v5 == [] and calls["n"] == before + 2:
+            ok("扩展失败不缓存, 下次照常重试")
+        else:
+            fail("扩展失败不缓存, 下次照常重试", f"v4={v4} v5={v5} calls={calls['n'] - before}")
+    finally:
+        kb_qa.QUERY_EXPAND_ENABLED = old_enabled
+        kb_qa.chat_completion = old_fn
+        kb_qa._EXPAND_CACHE.clear()
+
+
 def run_unit_tests():
     test_parse_variants()
     test_search_multi()
@@ -421,6 +661,9 @@ def run_unit_tests():
     test_hits_match_query()
     test_web_answer_to_api()
     test_hyde_gate()
+    test_title_filter()
+    test_qa_cache()
+    test_expand_cache()
 
 
 # ═════════════════════════════════════════════════════

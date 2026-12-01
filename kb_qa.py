@@ -36,7 +36,8 @@ import json
 import os
 import re
 import time
-from dataclasses import dataclass, field
+from collections import OrderedDict
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from dotenv import load_dotenv
@@ -101,6 +102,67 @@ _HYDE_PROMPT = """针对下面的问题, 直接写一段 80~120 字的假设性�
 ABSTAIN_ANSWER = "知识库中不存在相关信息。"
 
 
+# ─── 查询扩展提速: 变体缓存 + 请求超时上限 ──────────────
+# sensenova-6.8-flash-lite 的 expand 延迟波动大 (实测 1.2~8s, 偶发 30s+ 卡死),
+# 变体只与问题本身有关 (与库内容无关), 缓存命中即可跳过整次 LLM 调用;
+# 超时上限兜住最坏情况, 超时按"扩展失败"处理 (回退无变体检索, 与现有降级路径一致)。
+EXPAND_TIMEOUT = float(os.getenv("RAG_EXPAND_TIMEOUT", "8") or 8)   # 扩展请求超时上限 (秒)
+EXPAND_CACHE_TTL = 3600                                             # 变体缓存有效期 (秒)
+EXPAND_CACHE_MAX = 256                                              # 变体缓存最多条数 (LRU)
+_EXPAND_CACHE: "OrderedDict[str, tuple[float, list[str]]]" = OrderedDict()
+
+# ─── 答案缓存 (指纹验证 LRU + TTL) ─────────────────────
+# 命中条件: 同 namespace + 同问题 + 同 top_k, 且库指纹 (KnowledgeBaseStore.get_fingerprint,
+# 文档级元数据哈希) 未变。上传/删除/同量替换文档都会改变指纹, 缓存自动整体失效,
+# 不会返回过期答案; 拒答结果同样缓存 (G3 拒答也要走完整 LLM 调用, 是最贵的一类)。
+QA_CACHE_TTL = 1800                                                 # 答案缓存有效期 (秒)
+QA_CACHE_MAX = 128                                                  # 答案缓存最多条数 (LRU)
+_QA_CACHE: "OrderedDict[tuple[str, str, int], tuple[float, str, QAResult]]" = OrderedDict()
+
+
+def _qa_cache_get(key: tuple[str, str, int], fingerprint: str) -> QAResult | None:
+    """取缓存答案; 过期或库指纹变化时清除该条目并返回 None"""
+    entry = _QA_CACHE.get(key)
+    if entry is None:
+        return None
+    ts, fp, result = entry
+    if time.time() - ts > QA_CACHE_TTL or fp != fingerprint:
+        _QA_CACHE.pop(key, None)
+        return None
+    _QA_CACHE.move_to_end(key)
+    return result
+
+
+def _qa_cache_put(key: tuple[str, str, int], fingerprint: str, result: QAResult) -> None:
+    """写入缓存答案 (LRU 淘汰最旧条目)"""
+    _QA_CACHE[key] = (time.time(), fingerprint, result)
+    _QA_CACHE.move_to_end(key)
+    while len(_QA_CACHE) > QA_CACHE_MAX:
+        _QA_CACHE.popitem(last=False)
+
+
+# ─── 元数据过滤: 从问题规则抽取文档标题 ─────────────────
+# 自查询 (self-query) 的轻量实现: 不走 LLM, 用规则从问题里抽取
+# "《X》/ 标题包含X / 来自X的文档" 式的标题意图, 交给 search_multi
+# 做标题子串过滤。抽取过严导致空结果时由调用方回退全库检索, 不会误拒答。
+_TITLE_FILTER_PATTERNS: list[re.Pattern[str]] = [
+    re.compile(r"《([^《》]{1,60}?)》"),                                               # 《标题》
+    re.compile(r"标题(?:里|中|内)?(?:包含|含有|是|为|叫)[:：]?\s*['\"“']?([^，。？！,'\"”]{1,40}?)(?=的?(?:这篇|这个|该)?(?:文档|资料|文件)|[，。？！?吗呢]|\s|$)"),  # 标题包含X
+    re.compile(r"(?:来自|出自)\s*['\"“']?([^，。？！'\"”]{1,40}?)(?=的?(?:文档|资料|文件))"),    # 来自X的文档
+]
+
+
+def _extract_title_filter(question: str) -> str:
+    """从问题中规则抽取文档标题过滤词; 抽不到返回空串 (不过滤)"""
+    for pat in _TITLE_FILTER_PATTERNS:
+        m = pat.search(question or "")
+        if m:
+            t = (m.group(1) or "").strip().strip("《》'\"“”")
+            if t:
+                return t
+    return ""
+
+
 # ─── 数据结构 ──────────────────────────────────────────
 
 @dataclass
@@ -139,6 +201,7 @@ class QAResult:
     expand_ms: float = 0.0              # 查询扩展耗时
     hyde_ms: float = 0.0                # HyDE 假设性文档生成耗时
     query_variants: list[str] = field(default_factory=list)  # 检索变体 (不含原始问题)
+    cached: bool = False                # 本次结果是否命中答案缓存
 
     def to_api(self) -> dict[str, Any]:
         return {
@@ -155,6 +218,7 @@ class QAResult:
             "expandMs": round(self.expand_ms),
             "hydeMs": round(self.hyde_ms),
             "queryVariants": self.query_variants,
+            "cached": self.cached,
         }
 
 
@@ -292,11 +356,23 @@ def _parse_variants(raw: str) -> list[str]:
 
 
 async def _expand_query(question: str) -> tuple[list[str], float]:
-    """LLM 查询扩展: 生成检索变体 (未启用/失败时返回空列表, 走原始问题)。"""
+    """LLM 查询扩展: 生成检索变体 (未启用/失败/超时时返回空列表, 走原始问题)。
+
+    带变体缓存: 同一问题重复提问直接命中, 跳过整次 LLM 调用 (expand_ms 记 0)。
+    """
     if not QUERY_EXPAND_ENABLED or EXPAND_VARIANTS <= 0:
         return [], 0.0
     if len(question) < MIN_EXPAND_QUESTION_CHARS:
         return [], 0.0
+
+    # ── 变体缓存命中 ──
+    cached = _EXPAND_CACHE.get(question)
+    if cached is not None:
+        ts, variants = cached
+        if time.time() - ts <= EXPAND_CACHE_TTL:
+            _EXPAND_CACHE.move_to_end(question)
+            return list(variants), 0.0
+        _EXPAND_CACHE.pop(question, None)
 
     t0 = time.perf_counter()
     try:
@@ -307,6 +383,7 @@ async def _expand_query(question: str) -> tuple[list[str], float]:
             }],
             temperature=0.3,      # 扩展需要一点发散, 但不能离题
             max_tokens=512,
+            timeout=EXPAND_TIMEOUT,   # 扩展延迟波动大, 超时按失败处理 (回退无变体)
         )
         raw = (resp.choices[0].message.content or "").strip()
     except Exception as e:
@@ -324,7 +401,12 @@ async def _expand_query(question: str) -> tuple[list[str], float]:
         if len(variants) >= EXPAND_VARIANTS:
             break
 
+    # 只缓存成功产出 (失败不缓存, 下次照常重试)
     if variants:
+        _EXPAND_CACHE[question] = (time.time(), list(variants))
+        _EXPAND_CACHE.move_to_end(question)
+        while len(_EXPAND_CACHE) > EXPAND_CACHE_MAX:
+            _EXPAND_CACHE.popitem(last=False)
         print(f"[kb-qa] 查询扩展: {question[:30]!r} → {variants}")
     return variants, expand_ms
 
@@ -361,9 +443,10 @@ async def answer_from_kb(
     question: str,
     top_k: int = RETRIEVAL_TOP_K,
 ) -> QAResult:
-    """受控问答主入口。
+    """受控问答主入口 (带答案缓存)。
 
     严格只依据知识库回答; 证据不足则拒答。
+    同一问题且库指纹 (文档级元数据哈希) 未变时直接返回缓存结果 (cached=True)。
     """
     question = (question or "").strip()
     if not question:
@@ -373,6 +456,27 @@ async def answer_from_kb(
         )
 
     namespace = get_kb_namespace(session_id)
+
+    # ── 答案缓存: 库指纹验证, 上传/删除/同量替换文档均自动失效 ──
+    fingerprint = kb_store.get_fingerprint(namespace)
+    cache_key = (namespace, question, top_k)
+    cached = _qa_cache_get(cache_key, fingerprint)
+    if cached is not None:
+        print(f"[kb-qa] 答案缓存命中: {question[:30]!r}")
+        return replace(cached, cached=True)
+
+    result = await _answer_from_kb_impl(session_id, question, top_k, namespace)
+    _qa_cache_put(cache_key, fingerprint, result)
+    return result
+
+
+async def _answer_from_kb_impl(
+    session_id: str,
+    question: str,
+    top_k: int,
+    namespace: str,
+) -> QAResult:
+    """受控问答实际执行 (缓存未命中时调用)。"""
     t_start = time.perf_counter()
 
     # ── 查询扩展 (LLM 生成检索变体, 失败自动回退原始问题) ──
@@ -384,10 +488,19 @@ async def answer_from_kb(
     if hyde_text:
         queries.append(hyde_text)
 
+    # ── 元数据过滤: 规则抽取标题意图 (《X》/标题包含X/来自X的文档) ──
+    title_filter = _extract_title_filter(question)
+
     # ── 检索 (多查询融合: 每路独立召回, 同块取最大分) ──
     t_ret = time.perf_counter()
     try:
-        results = await kb_store.search_multi(namespace, queries, limit=top_k)
+        results = await kb_store.search_multi(
+            namespace, queries, limit=top_k, title_filter=title_filter,
+        )
+        if title_filter and not results:
+            # 规则抽取可能过严 (如《X》是强调而非标题), 空结果回退全库检索, 不误拒答
+            print(f"[kb-qa] 标题过滤 {title_filter!r} 无命中, 回退全库检索")
+            results = await kb_store.search_multi(namespace, queries, limit=top_k)
     except Exception as e:
         return QAResult(
             answer=ABSTAIN_ANSWER, grounded=False,

@@ -40,8 +40,13 @@ async def chat_completion(
     tools: list[dict[str, Any]] | None = None,
     temperature: float = 0.1,
     max_tokens: int = 4096,
+    timeout: float | None = None,
 ) -> Any:
-    """异步调用 chat completion 接口"""
+    """异步调用 chat completion 接口。
+
+    timeout: 单次请求超时上限 (秒), None 用客户端默认;
+    超时抛 APITimeoutError (Exception 子类), 由调用方降级处理。
+    """
     client = get_deepseek_client()
     kwargs: dict[str, Any] = {
         "model": MODEL,
@@ -52,6 +57,8 @@ async def chat_completion(
     if tools:
         kwargs["tools"] = tools
         kwargs["tool_choice"] = "auto"
+    if timeout is not None:
+        kwargs["timeout"] = timeout
     return await client.chat.completions.create(**kwargs)
 
 

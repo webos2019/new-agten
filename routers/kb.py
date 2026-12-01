@@ -865,3 +865,166 @@ async def kb_compare(request: Request):
         "langchain": lc_api,
         "faster": faster,
     }
+
+
+# ─── RAG 系统评估 (all-in-rag 第六章 "RAG 三元组") ─────────────
+
+
+def _eval_guard() -> JSONResponse | None:
+    """评估依赖 rag_eval (openai 客户端复用 deepseek 配置), 加载失败时明确报错。"""
+    try:
+        import rag_eval  # noqa: F401
+        return None
+    except Exception as e:
+        return JSONResponse({"error": f"评估模块加载失败: {e}"}, status_code=503)
+
+
+@router.post("/eval")
+async def kb_eval(request: Request):
+    """主框架 RAG 评估 — 对给定问题集跑 /ask 并做三元组评分
+
+    请求体: {"sessionId": "sess_xxx", "questions": ["q1", "q2"], "topK": 5}
+    响应: {
+      "summary": {caseCount, avgContextRelevance, avgFaithfulness, avgAnswerRelevance, groundedRate},
+      "results": [{question, answer, gate, grounded, contextRelevance, faithfulness, answerRelevance}]
+    }
+    """
+    guard = _eval_guard()
+    if guard is not None:
+        return guard
+
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"error": "请求解析失败"}, status_code=400)
+
+    session_id = body.get("sessionId", "")
+    questions = body.get("questions") or []
+    if not session_id:
+        return JSONResponse({"error": "sessionId 必填"}, status_code=400)
+    if not questions or not isinstance(questions, list):
+        return JSONResponse({"error": "questions 必须为非空数组"}, status_code=400)
+
+    try:
+        top_k = int(body.get("topK", 5))
+    except Exception:
+        top_k = 5
+    top_k = max(1, min(top_k, 20))
+
+    import asyncio
+    import rag_eval
+    from kb_qa import answer_from_kb
+
+    async def _run_one(q: str) -> dict:
+        rag = (await answer_from_kb(session_id, q, top_k=top_k)).to_api()
+        ctx = "\n\n".join(
+            s.get("text", "") for s in (rag.get("citations") or rag.get("sources") or [])
+        )
+        triad = await asyncio.to_thread(
+            rag_eval.evaluate_case, q, ctx, rag.get("answer", "")
+        )
+        return {
+            **triad,
+            "answer": (rag.get("answer") or "")[:300],
+            "grounded": rag.get("grounded", False),
+            "gate": rag.get("gate", ""),
+            "elapsedMs": rag.get("elapsedMs", 0),
+        }
+
+    try:
+        results = await asyncio.gather(*[_run_one(str(q)) for q in questions])
+    except Exception as e:
+        return JSONResponse({"error": f"评估执行失败: {e}"}, status_code=500)
+    results = list(results)
+
+    def _avg(key: str) -> float:
+        vals = [r[key]["score"] for r in results if r[key]["score"] >= 0]
+        return round(sum(vals) / len(vals), 2) if vals else -1
+
+    summary = {
+        "engine": "primary",
+        "caseCount": len(results),
+        "avgContextRelevance": _avg("contextRelevance"),
+        "avgFaithfulness": _avg("faithfulness"),
+        "avgAnswerRelevance": _avg("answerRelevance"),
+        "groundedRate": (
+            round(sum(1 for r in results if r["grounded"]) / len(results), 2)
+            if results else 0
+        ),
+    }
+    return {"summary": summary, "results": results}
+
+
+@router.post("/lc/eval")
+async def kb_lc_eval(request: Request):
+    """LangChain 备用框架 RAG 评估 — 对给定问题集跑 /lc/ask 并做三元组评分
+
+    请求体: {"sessionId": "sess_xxx", "questions": ["q1", "q2"], "topK": 5}
+    """
+    guard = _eval_guard()
+    if guard is not None:
+        return guard
+    lc_guard = _lc_guard()
+    if lc_guard is not None:
+        return lc_guard
+
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"error": "请求解析失败"}, status_code=400)
+
+    session_id = body.get("sessionId", "")
+    questions = body.get("questions") or []
+    if not session_id:
+        return JSONResponse({"error": "sessionId 必填"}, status_code=400)
+    if not questions or not isinstance(questions, list):
+        return JSONResponse({"error": "questions 必须为非空数组"}, status_code=400)
+
+    try:
+        top_k = int(body.get("topK", 5))
+    except Exception:
+        top_k = 5
+    top_k = max(1, min(top_k, 20))
+
+    import asyncio
+    import lc_rag
+    import rag_eval
+
+    namespace = get_kb_namespace(session_id)
+
+    async def _run_one(q: str) -> dict:
+        rag = await asyncio.to_thread(lc_rag.ask, namespace, q, top_k)
+        ctx = "\n\n".join(s.get("text", "") for s in rag.get("sources", []))
+        triad = await asyncio.to_thread(
+            rag_eval.evaluate_case, q, ctx, rag.get("answer", "")
+        )
+        return {
+            **triad,
+            "answer": (rag.get("answer") or "")[:300],
+            "grounded": rag.get("grounded", False),
+            "gate": rag.get("gate", ""),
+            "elapsedMs": rag.get("elapsedMs", 0),
+        }
+
+    try:
+        results = await asyncio.gather(*[_run_one(str(q)) for q in questions])
+    except Exception as e:
+        return JSONResponse({"error": f"评估执行失败: {e}"}, status_code=500)
+    results = list(results)
+
+    def _avg(key: str) -> float:
+        vals = [r[key]["score"] for r in results if r[key]["score"] >= 0]
+        return round(sum(vals) / len(vals), 2) if vals else -1
+
+    summary = {
+        "engine": "langchain-chroma",
+        "caseCount": len(results),
+        "avgContextRelevance": _avg("contextRelevance"),
+        "avgFaithfulness": _avg("faithfulness"),
+        "avgAnswerRelevance": _avg("answerRelevance"),
+        "groundedRate": (
+            round(sum(1 for r in results if r["grounded"]) / len(results), 2)
+            if results else 0
+        ),
+    }
+    return {"summary": summary, "results": results}

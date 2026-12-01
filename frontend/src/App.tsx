@@ -7,6 +7,7 @@ import ErrorBoundary from './components/ErrorBoundary'
 import KnowledgeBase from './components/KnowledgeBase'
 import KbQA from './components/KbQA'
 import VoiceChat from './components/VoiceChat'
+import RagEval from './components/RagEval'
 import { useChat } from './hooks/useChat'
 import { useConversations } from './hooks/useConversations'
 import { useInputHistory } from './hooks/useInputHistory'
@@ -187,6 +188,10 @@ export default function App() {
                 ) : view === 'voice' ? (
                     <div className="flex-1 overflow-hidden voicechat-view-container">
                         <ErrorBoundary><VoiceChat sessionId={conversations.sessionId} /></ErrorBoundary>
+                    </div>
+                ) : view === 'rageval' ? (
+                    <div className="flex-1 overflow-hidden rageval-view-container">
+                        <ErrorBoundary><RagEval sessionId={conversations.sessionId} /></ErrorBoundary>
                     </div>
                 ) : (
                     <>

@@ -11,6 +11,8 @@ interface Props {
 }
 
 const STEP_MS = 1700
+/** 自动播放时长上限：到点停在当前进度，手动点播放不受此限制 */
+const AUTO_PLAY_MS = 3000
 
 // rough.js 通过 CDN 挂到 window（见 index.html），拿不到时降级为普通 SVG
 function getRough(svg: SVGSVGElement): any | null {
@@ -75,6 +77,7 @@ const VizBoard: React.FC<Props> = ({ script, autoPlay = false }) => {
   // autoPlay：首次拿到可用脚本就直接开画（只触发一次，避免重渲染把动画打回第一步）
   // fingerprint：脚本内容变了（切换会话 / 重新生成）要重置，否则同一 key 位置会沿用旧进度
   const autoStarted = useRef(false)
+  const autoTimer = useRef<number | null>(null)
   const fingerprint = useMemo(() => JSON.stringify(script), [script])
   const lastFp = useRef(fingerprint)
 
@@ -90,6 +93,19 @@ const VizBoard: React.FC<Props> = ({ script, autoPlay = false }) => {
     autoStarted.current = true
     setStep(0)
     setPlaying(true)
+    // 自动播放跑满 AUTO_PLAY_MS 就暂停，停在已画到的步骤；
+    // 手动点播放会清掉这个计时器，可以接着看完
+    if (autoTimer.current) window.clearTimeout(autoTimer.current)
+    autoTimer.current = window.setTimeout(() => {
+      autoTimer.current = null
+      setPlaying(false)
+    }, AUTO_PLAY_MS)
+    return () => {
+      if (autoTimer.current) {
+        window.clearTimeout(autoTimer.current)
+        autoTimer.current = null
+      }
+    }
   }, [autoPlay, total, fingerprint])
 
   const visible = useMemo(
@@ -270,7 +286,12 @@ const VizBoard: React.FC<Props> = ({ script, autoPlay = false }) => {
           <div className="viz-controls">
             <button className="viz-btn" onClick={() => { setStep(0); setPlaying(false) }} title="从头开始">⏮</button>
             <button className="viz-btn" onClick={() => { setStep((s) => Math.max(0, s - 1)); setPlaying(false) }} disabled={!canPrev} title="上一步">◀</button>
-            <button className="viz-btn viz-btn-play" onClick={() => { if (step >= total - 1) setStep(0); setPlaying((p) => !p) }} title={playing ? '暂停' : '播放'}>
+            <button className="viz-btn viz-btn-play" onClick={() => {
+              // 手动接管播放后，不再受自动播放 3 秒上限约束
+              if (autoTimer.current) { window.clearTimeout(autoTimer.current); autoTimer.current = null }
+              if (step >= total - 1) setStep(0)
+              setPlaying((p) => !p)
+            }} title={playing ? '暂停' : '播放'}>
               {playing ? '⏸ 暂停' : '▶ 播放'}
             </button>
             <button className="viz-btn" onClick={() => { setStep((s) => Math.min(total - 1, s + 1)); setPlaying(false) }} disabled={!canNext} title="下一步">▶</button>

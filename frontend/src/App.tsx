@@ -169,8 +169,8 @@ export default function App() {
                 onRename={conversations.renameConversation}
             />
 
-            {/* 右侧主区域 */}
-            <div className="flex flex-1 flex-col overflow-hidden">
+            {/* 右侧主区域 — 宽度为左侧会话栏的 2 倍 */}
+            <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
                 <Header
                     mode={mode}
                     onSetMode={setMode}

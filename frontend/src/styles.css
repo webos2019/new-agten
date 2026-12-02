@@ -2754,3 +2754,13 @@ html.dark .viz-btn-play { color: #0f1620; }
 .drawcast-btn-adjust { background: #e0e7ff; color: #4338ca; }
 .drawcast-btn-confirm:hover:not(:disabled) { opacity: 0.88; }
 .drawcast-btn-adjust:hover:not(:disabled) { opacity: 0.88; }
+
+/* ─── 首页布局: 左侧会话栏 : 右侧主区域 = 1 : 2 ─── */
+.conv-sidebar {
+    width: 33.3333%;      /* 右侧 flex-1 拿剩下 66.6667%，正好是左侧 2 倍 */
+    flex: 0 0 33.3333%;
+    min-width: 240px;     /* 窄屏兜底，避免会话列表挤成一条 */
+}
+@media (max-width: 900px) {
+    .conv-sidebar { width: 34%; flex-basis: 34%; min-width: 200px; }
+}

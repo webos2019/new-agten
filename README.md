@@ -182,6 +182,7 @@ newtaskpy/
   rdm.py              # 递归决策模型（系统 1 轻量决策树）
   rdm_demo.py         # RDM 决策路径演示
   rdm_billing.py      # RDM 真实账单对比（开关两轮，读 API usage）
+  rdm_open_compare.py # 开放题对照（验证系统1不干预生成类问题）
   validators.py       # 输入验证
   tools/              # 工具实现
     __init__.py       # 自动注册所有工具和技能

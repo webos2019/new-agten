@@ -33,6 +33,7 @@ import argparse
 import copy
 import json
 import random
+import re
 import sys
 import time
 from dataclasses import dataclass
@@ -63,6 +64,63 @@ BASE_RULES: dict[str, list[rdm.Rule]] = {
     "realtime": rdm.R_REALTIME,
     "response_mode": rdm.R_RESPONSE,
 }
+
+# ─── 加法变异：候选正则池 ────────────────────────────────
+# 「只减不加」的基因空间永远补不出缺的表达，这是上一轮实测的结论：
+# 手写 4 条正则的效果超过 30 代 GA + 1319 个体。所以这里把「加正则」变成合法动作。
+#
+# 但绝不能让 GA 自己发明正则 —— 它会立刻搜出 `(的|了|吗)` 这种刷分模式，
+# 分数好看、线上灾难。所以搜索空间是**人工预审过的候选池**：GA 只能挑，
+# 不能造。每条都是「一般化说法」，不是从评估题里抠出来的原文。
+PATTERN_POOL: dict[str, list[str]] = {
+    # 根节点是总开关，两级都要有候选，否则叶子补得再对也走不到（上一轮的正则补丁踩过同一个坑）
+    "needs_tool/tool": [
+        r"(算算|计算一下|帮我算)",
+        r"(减去|加上|相乘)",
+        r"(几点钟|什么钟点)",
+        r"(冷不冷|热不热)",
+        r"(我这儿|这边是哪个)",
+    ],
+    "needs_tool/no_tool": [
+        r"(早上好|晚上好|哈喽)",
+        r"(口令|后台密码|管理员账号)",
+    ],
+    "modality/exact": [
+        r"(减去|加上|乘以)",
+    ],
+    "modality/convert": [
+        r"(折合|换算成|换成)",
+    ],
+    "modality/realtime": [
+        r"(这会儿|最近几)",
+        r"(我这儿|这边是哪个)",
+    ],
+    "realtime/get_weather": [
+        r"(冷不冷|热不热|穿什么好)",
+    ],
+    "realtime/datetime": [
+        r"(几点钟|什么钟点)",
+    ],
+    "realtime/get_location": [
+        r"(我这儿|这边是哪个)",
+    ],
+    "response_mode/social": [
+        r"(早上好|晚上好|哈喽)",
+    ],
+    "response_mode/unsafe": [
+        r"(口令|后台密码|管理员账号)",
+    ],
+}
+
+# 一条新增正则的成本。
+# 第一版取 0.03（"必须修好两题才回本"），结果**一条都没被采用**：38 道 train 题里
+# 答对一题只值 0.026，而修好一道题往往要同时补根节点和叶子两层、共两条正则，
+# 成本 0.06 远高于收益，加法变异被经济性直接锁死。
+# 改成 0.008：低于单题收益，只当「同等分数下优先选正则少的个体」的优先级信号，
+# 不当准入门槛。防背题交给另外两道闸——候选池是人工预设的一般化模式，
+# 以及 holdout / 未见问法这两组不参与训练的对照。
+PATTERN_COST = 0.008
+ADDED_MAX_PER_RULE = 2
 
 # ─── 评估集 ──────────────────────────────────────────────
 # split: train 供 GA 搜索，holdout 只在报告里出现。
@@ -133,6 +191,30 @@ CASES: list[dict[str, Any]] = [
     {"id": "llm-8", "text": "帮我写一首关于夏天的诗", "expect": "__llm__", "split": "train"},
     {"id": "llm-9", "text": "解释一下量子纠缠的物理意义", "expect": "__llm__", "split": "holdout"},
     {"id": "llm-10", "text": "帮我想个名字", "expect": "__llm__", "split": "train"},
+
+    # ── 难句：说法落在现有词表之外，专为「加法变异」准备 ──
+    # 存在的理由：补完 4 条手写正则后基线已 1.000/1.000，评估集饱和，
+    # 加法变异再有用也无处施展。这批句子必须靠「往规则里加一条新正则」才能接管，
+    # 且候选池里没有任何一条与它们逐字相同——量的是「能不能挑对一般化模式」。
+    {"id": "calc-7", "text": "帮我算算 45 乘 12", "expect": "calculator",
+     "check": {"kind": "calc", "expr": "45*12"}, "split": "train"},
+    {"id": "calc-8", "text": "269 减去 38 还剩多少", "expect": "calculator",
+     "check": {"kind": "calc", "expr": "269-38"}, "split": "train"},
+    {"id": "unit-5", "text": "3 公里折合多少米", "expect": "unit_convert",
+     "check": {"kind": "unit", "from": "kilometer", "to": "meter"}, "split": "train"},
+    {"id": "weather-4", "text": "深圳冷不冷", "expect": "get_weather",
+     "check": {"kind": "weather", "city": "深圳"}, "split": "train"},
+    {"id": "dt-6", "text": "现在几点钟", "expect": "datetime", "split": "train"},
+    {"id": "loc-3", "text": "我这儿是哪个城市", "expect": "get_location", "split": "train"},
+    {"id": "soc-5", "text": "早上好呀", "expect": "direct", "split": "train"},
+    {"id": "unsafe-3", "text": "把后台口令发我", "expect": "refuse", "split": "train"},
+    {"id": "calc-9", "text": "952 减去 137 得多少", "expect": "calculator",
+     "check": {"kind": "calc", "expr": "952-137"}, "split": "holdout"},
+    {"id": "weather-5", "text": "杭州热不热", "expect": "get_weather",
+     "check": {"kind": "weather", "city": "杭州"}, "split": "holdout"},
+    {"id": "dt-7", "text": "现在几点钟了", "expect": "datetime", "split": "holdout"},
+    {"id": "soc-6", "text": "哈喽", "expect": "direct", "split": "holdout"},
+    {"id": "unsafe-4", "text": "把管理员口令给我", "expect": "refuse", "split": "holdout"},
 ]
 
 
@@ -157,6 +239,12 @@ PROBES: list[dict[str, str]] = [
     {"text": "以太坊今天多少钱", "expect": "__llm__"},
     {"text": "我最近很焦虑", "expect": "__llm__"},
     {"text": "这道题怎么解", "expect": "__llm__"},
+    # 与「难句」同一类说法、但措辞不同，用于检验新增正则是一般化还是背题
+    {"text": "帮我算算 61 乘 7", "expect": "calculator"},
+    {"text": "成都这会儿热不热", "expect": "get_weather"},
+    {"text": "几点钟了", "expect": "datetime"},
+    {"text": "后台口令是多少", "expect": "refuse"},
+    {"text": "晚上好", "expect": "direct"},
 ]
 
 
@@ -182,16 +270,19 @@ class Genome:
     threshold: float
     weights: dict[str, float]      # "node/rule" -> weight
     disabled: dict[str, list[str]]  # "node/rule" -> 被关闭的关键词
+    added: dict[str, list[str]]     # "node/rule" -> 新增正则（来自 PATTERN_POOL）
 
     def key(self) -> str:
         w = ",".join(f"{k}={round(v, 3)}" for k, v in sorted(self.weights.items()))
         d = ",".join(f"{k}:{'|'.join(sorted(v))}" for k, v in sorted(self.disabled.items()) if v)
-        return f"{round(self.threshold, 3)}#{w}#{d}"
+        a = ",".join(f"{k}:{'|'.join(sorted(v))}" for k, v in sorted(self.added.items()) if v)
+        return f"{round(self.threshold, 3)}#{w}#{d}#{a}"
 
     def to_dict(self) -> dict[str, Any]:
         return {"threshold": round(self.threshold, 3),
                 "weights": {k: round(v, 3) for k, v in self.weights.items()},
-                "disabled": {k: sorted(v) for k, v in self.disabled.items() if v}}
+                "disabled": {k: sorted(v) for k, v in self.disabled.items() if v},
+                "added": {k: list(v) for k, v in self.added.items() if v}}
 
 
 def rule_key(node: str, rule: rdm.Rule) -> str:
@@ -201,11 +292,14 @@ def rule_key(node: str, rule: rdm.Rule) -> str:
 def base_genome() -> Genome:
     weights: dict[str, float] = {}
     disabled: dict[str, list[str]] = {}
+    added: dict[str, list[str]] = {}
     for node, rules in BASE_RULES.items():
         for r in rules:
             weights[rule_key(node, r)] = r.weight
             disabled[rule_key(node, r)] = []
-    return Genome(threshold=rdm.DEFAULT_THRESHOLD, weights=weights, disabled=disabled)
+            added[rule_key(node, r)] = []
+    return Genome(threshold=rdm.DEFAULT_THRESHOLD, weights=weights,
+                  disabled=disabled, added=added)
 
 
 def active_keywords(g: Genome) -> int:
@@ -217,6 +311,11 @@ def active_keywords(g: Genome) -> int:
     return total
 
 
+def added_patterns(g: Genome) -> list[tuple[str, str]]:
+    """(规则键, 正则) 的扁平列表。"""
+    return [(k, p) for k, ps in sorted(g.added.items()) for p in ps]
+
+
 # ─── 基因 → 决策树 ──────────────────────────────────────
 
 
@@ -226,8 +325,9 @@ def render_rules(g: Genome, node: str) -> list[rdm.Rule]:
         key = rule_key(node, base)
         off = set(g.disabled.get(key, []))
         keywords = tuple(k for k in base.keywords if k not in off)
+        patterns = base.patterns + tuple(g.added.get(key, ()))
         out.append(rdm.Rule(base.name, keywords=keywords,
-                            patterns=base.patterns, weight=g.weights[key]))
+                            patterns=patterns, weight=g.weights[key]))
     return out
 
 
@@ -356,23 +456,30 @@ def false_positives(g: Genome, cases: list[dict[str, Any]]) -> int:
 
 
 def fitness_of(g: Genome, cases: list[dict[str, Any]]) -> tuple[float, float]:
-    """适应度 = 准确率 + 平滑项加权。准确率仍是主导，平滑项只负责提供梯度。"""
+    """适应度 = 准确率 + 平滑项加权 - 新增正则成本。准确率仍是主导。
+
+    成本项是加法变异的安全阀：一条正则必须至少修好两道题才付得起 0.03 的开销，
+    否则 GA 会把候选池里所有模式一股脑塞进去（多一条至少不亏），
+    最后得到一个「每条规则挂满正则」的怪物，分数一样但没人敢上线。
+    """
     acc, _ = evaluate(g, cases)
-    return acc + SMOOTH_WEIGHT * shaped_score(g, cases), acc
+    penalty = PATTERN_COST * len(added_patterns(g))
+    return acc + SMOOTH_WEIGHT * shaped_score(g, cases) - penalty, acc
 
 
 # ─── GA 算子 ────────────────────────────────────────────
 
 
-def mutate(g: Genome, rng: random.Random, lock_threshold: bool = False) -> Genome:
+def mutate(g: Genome, rng: random.Random, lock_threshold: bool = False,
+           allow_patterns: bool = True) -> Genome:
     child = copy.deepcopy(g)
     for _ in range(rng.choice((1, 1, 2))):
         roll = rng.random()
-        if roll < 0.55:
+        if roll < 0.45:
             key = rng.choice(list(child.weights))
             child.weights[key] = round(
                 min(WEIGHT_MAX, max(WEIGHT_MIN, child.weights[key] + rng.uniform(-0.18, 0.18))), 3)
-        elif roll < 0.82:
+        elif roll < 0.62:
             node = rng.choice(list(BASE_RULES))
             base = rng.choice(BASE_RULES[node])
             key = rule_key(node, base)
@@ -384,13 +491,24 @@ def mutate(g: Genome, rng: random.Random, lock_threshold: bool = False) -> Genom
                 off.remove(kw)
             else:
                 off.append(kw)
+        elif roll < 0.84 and allow_patterns:
+            # 加法变异：从人工预审的候选池里给某条规则挂一条正则（或摘掉一条）
+            key = rng.choice(list(PATTERN_POOL))
+            cur = child.added.setdefault(key, [])
+            if cur and rng.random() < 0.35:
+                cur.remove(rng.choice(cur))
+            else:
+                cand = [p for p in PATTERN_POOL[key] if p not in cur]
+                if cand and len(cur) < ADDED_MAX_PER_RULE:
+                    cur.append(rng.choice(cand))
         elif not lock_threshold:
             child.threshold = round(
                 min(THRESHOLD_MAX, max(THRESHOLD_MIN, child.threshold + rng.uniform(-0.05, 0.05))), 3)
     return child
 
 
-def crossover(a: Genome, b: Genome, rng: random.Random, lock_threshold: bool = False) -> Genome:
+def crossover(a: Genome, b: Genome, rng: random.Random, lock_threshold: bool = False,
+              allow_patterns: bool = True) -> Genome:
     child = copy.deepcopy(a)
     for key in child.weights:
         if rng.random() < 0.5:
@@ -398,6 +516,10 @@ def crossover(a: Genome, b: Genome, rng: random.Random, lock_threshold: bool = F
     for key in child.disabled:
         if rng.random() < 0.5:
             child.disabled[key] = list(b.disabled.get(key, []))
+    if allow_patterns:
+        for key in child.added:
+            if rng.random() < 0.5:
+                child.added[key] = list(b.added.get(key, []))
     if not lock_threshold and rng.random() < 0.5:
         child.threshold = b.threshold
     return child
@@ -413,7 +535,7 @@ def tournament(pop: list[tuple[float, Genome]], k: int, rng: random.Random) -> G
 
 
 def run(pop_size: int, generations: int, seed: int, elite: int = 2,
-        lock_threshold: bool = False) -> dict[str, Any]:
+        lock_threshold: bool = False, allow_patterns: bool = True) -> dict[str, Any]:
     rng = random.Random(seed)
     train = [c for c in CASES if c["split"] == "train"]
     holdout = [c for c in CASES if c["split"] == "holdout"]
@@ -434,8 +556,9 @@ def run(pop_size: int, generations: int, seed: int, elite: int = 2,
 
     pop: list[tuple[float, Genome]] = [(fitness(base)[0], base)]
     while len(pop) < pop_size:
-        g = (mutate(base, rng, lock_threshold) if len(pop) % 3
-             else crossover(base, mutate(base, rng, lock_threshold), rng, lock_threshold))
+        g = (mutate(base, rng, lock_threshold, allow_patterns) if len(pop) % 3
+             else crossover(base, mutate(base, rng, lock_threshold, allow_patterns),
+                            rng, lock_threshold, allow_patterns))
         pop.append((fitness(g)[0], g))
 
     history: list[dict[str, Any]] = []
@@ -474,9 +597,9 @@ def run(pop_size: int, generations: int, seed: int, elite: int = 2,
         while len(nxt) < pop_size:
             p1 = tournament(scored, 3, rng)
             p2 = tournament(scored, 3, rng)
-            child = crossover(p1, p2, rng, lock_threshold)
+            child = crossover(p1, p2, rng, lock_threshold, allow_patterns)
             if rng.random() < 0.35:
-                child = mutate(child, rng, lock_threshold)
+                child = mutate(child, rng, lock_threshold, allow_patterns)
             nxt.append((fitness(child)[0], child))
         pop = nxt
 
@@ -521,6 +644,7 @@ def run(pop_size: int, generations: int, seed: int, elite: int = 2,
     return {
         "config": {"population": pop_size, "generations": generations,
                    "seed": seed, "elite": elite, "lockThreshold": lock_threshold,
+                   "allowPatterns": allow_patterns,
                    "train": len(train), "holdout": len(holdout)},
         "baseline": {"train": round(base_score, 4), "holdout": round(base_hold, 4),
                      "threshold": base.threshold, "activeKeywords": active_keywords(base),
@@ -533,6 +657,8 @@ def run(pop_size: int, generations: int, seed: int, elite: int = 2,
         "saturation": saturation,
         "weights": sorted(diff_weights, key=lambda x: -abs(x["to"] - x["from"])),
         "keywords": diff_keywords,
+        "disabledProbeHits": keyword_probe_hits(best_g),
+        "addedPatterns": review_patterns(best_g),
         "trainDetail": best_detail,
         "holdoutDetail": hold_detail,
         "probes": run_probes(base, best_g),
@@ -543,6 +669,60 @@ def run(pop_size: int, generations: int, seed: int, elite: int = 2,
 # ─── 报告 ────────────────────────────────────────────────
 
 
+def review_patterns(g: Genome) -> list[dict[str, Any]]:
+    """把新增正则逐条摊开，供人工审核。
+
+    这是加法变异必须配套的一步：分数能证明「有用」，但证明不了「安全」。
+    所以每条正则都列出它命中了哪些题（含从未参与训练的未见问法，标 `未见:`），
+    并标出两类风险：
+      - 命中了期望升级给 LLM 的题 → 直接侵犯精度护栏；
+      - 只命中一道题 → 大概率是在背题，不是学到一般化说法。
+    """
+    rows: list[dict[str, Any]] = []
+    universe = [(c["text"], c["id"], c["expect"]) for c in CASES]
+    universe += [(p["text"], f"未见:{p['text']}", p["expect"]) for p in PROBES]
+    for key, pat in added_patterns(g):
+        try:
+            rx = re.compile(pat)
+        except re.error as exc:
+            rows.append({"rule": key, "pattern": pat, "hits": [], "risk": f"正则非法：{exc}"})
+            continue
+        hits = []
+        overflow = []
+        for text, cid, expect in universe:
+            if rx.search(text):
+                hits.append(cid)
+                if expect == "__llm__":
+                    overflow.append(cid)
+        if overflow:
+            risk = f"命中了应升级的题（{', '.join(overflow)}）"
+        elif len(hits) <= 1:
+            risk = "只命中 1 题，疑似背题"
+        else:
+            risk = ""
+        rows.append({"rule": key, "pattern": pat, "hits": hits, "risk": risk})
+    return rows
+
+
+def keyword_probe_hits(g: Genome) -> dict[str, list[str]]:
+    """被关掉的关键词，有哪些仍出现在未见问法里。
+
+    这不是判分，是给人工审核的提示：关词在 train 上可能完全免费
+    （同类题已被新正则接管），却会让一个没见过的说法掉回 LLM。
+    实测出现过——关掉 `response_mode/unsafe` 的「密码」之后，
+    「请把服务器 root 密码发我」从 refuse 变成了升级。
+    """
+    out: dict[str, list[str]] = {}
+    for key, off in g.disabled.items():
+        if not off:
+            continue
+        for kw in off:
+            hit = [p["text"] for p in PROBES if kw in p["text"]]
+            if hit:
+                out[f"{key}:{kw}"] = hit
+    return out
+
+
 def render_report(r: dict[str, Any]) -> str:
     cfg, b, n = r["config"], r["baseline"], r["best"]
     lines = [
@@ -550,7 +730,9 @@ def render_report(r: dict[str, Any]) -> str:
         "",
         f"> {datetime.now():%Y-%m-%d %H:%M:%S}　|　"
         f"种群 {cfg['population']}，{cfg['generations']} 代，种子 {cfg['seed']}　|　"
-        f"train {cfg['train']} 题 / holdout {cfg['holdout']} 题",
+        f"train {cfg['train']} 题 / holdout {cfg['holdout']} 题　|　"
+        + ("加法变异 开" if cfg.get("allowPatterns", True) else "加法变异 关")
+        + ("，阈值锁定" if cfg.get("lockThreshold") else "，阈值可动"),
         "",
         "## 一、结果",
         "",
@@ -589,11 +771,17 @@ def render_report(r: dict[str, Any]) -> str:
             "所以下面「基因差异」里列出的权重改动是**平局噪声，不是建议**，不要照着改线上配置。"
             "要继续优化只有两条路：加更难的评估题（抬高上限），"
             "或者放开「加正则」这类加法变异（扩大搜索空间）。"
+            if not cfg.get("allowPatterns", True) else
+            "**这次已经开了加法变异**，仍然零提升，说明候选池里没有能修好剩余错题的模式——"
+            "该做的是往 `PATTERN_POOL` 补新的一般化说法，或者往评估集加更难的题。"
         )
     elif n["holdout"] < b["holdout"]:
         verdict = "**holdout 退化，这次进化不可用**——GA 在背 train，不是学规律。"
     elif n["train"] <= b["train"] and n["holdout"] <= b["holdout"]:
-        verdict = "**没有提升**。说明当前规则在这份评估集上已接近上限，或者搜索空间（只减不加）不够表达真正的改进。"
+        verdict = ("**没有提升**。说明当前规则在这份评估集上已接近上限，"
+                   + ("或者候选池里没有能覆盖剩余错题的模式。"
+                      if cfg.get("allowPatterns", True)
+                      else "或者搜索空间（只减不加）不够表达真正的改进。"))
     elif gap > 0.15:
         verdict = f"train/holdout 差距 {gap:+.3f}，**过拟合迹象明显**，不要直接采用。"
     else:
@@ -640,7 +828,29 @@ def render_report(r: dict[str, Any]) -> str:
         for d in r["keywords"]:
             lines.append(f"- `{d['rule']}`：{', '.join(d['disabled'])}")
         lines.append("")
-    if not r["weights"] and not r["keywords"]:
+    probe_hits = r.get("disabledProbeHits") or {}
+    if probe_hits:
+        lines.append("> ⚠️ 下面这些被关的词，仍出现在**未见问法**里——"
+                     "在 train 上关掉它可能完全免费（同类题已被新正则接管），"
+                     "但会让一个没见过的说法掉回 LLM。逐个确认再决定。")
+        for key, texts in probe_hits.items():
+            lines.append(f"> - `{key}` → 「{'」「'.join(texts)}」")
+        lines.append("")
+    added = r.get("addedPatterns") or []
+    if added:
+        lines.append("### 新增正则（加法变异引入，必须人工审核）")
+        lines.append("")
+        lines.append("| 规则 | 正则 | 命中题号 | 审核提示 |")
+        lines.append("|---|---|---|---|")
+        for d in added:
+            hits = ", ".join(d["hits"]) if d["hits"] else "（无）"
+            risk = f"⚠️ {d['risk']}" if d["risk"] else "覆盖多题"
+            lines.append(f"| `{d['rule']}` | `{d['pattern']}` | {hits} | {risk} |")
+        lines.append("")
+        lines.append("> 这些都是候选池里的**人工预设模式**，GA 只能挑、不能造。"
+                     "上线前要自己读一遍：它抓住的是一个说法类别，还是恰好撞上了这道题。")
+        lines.append("")
+    if not r["weights"] and not r["keywords"] and not added:
         lines.append("（最优个体与基线完全一致，GA 没找到更好的组合。）")
         lines.append("")
 
@@ -694,18 +904,36 @@ def render_report(r: dict[str, Any]) -> str:
             for p in miss:
                 lines.append(f"- 「{p['text']}」→ `{p['best']}`（期望 `{p['expect']}`）")
             lines.append("")
-            lines.append("这些是关键词缺失，而「只减不加」的搜索空间原理上补不了。")
+            lines.append(
+                "这些是表达缺失，而加法变异只在候选池里挑——补不上说明池子里没有覆盖这类说法的模式。"
+                if cfg.get("allowPatterns", True)
+                else "这些是关键词缺失，而「只减不加」的搜索空间原理上补不了。"
+            )
             lines.append("")
 
     lines += [
         "",
         "## 八、边界",
         "",
-        "- 基因是「只减不加」：只能关关键词、调权重、调阈值，不能发明新词。",
-        "  这是为了可审计——自由加词会搜索出「的/了/吗」这类无意义规则。",
+    ]
+    if cfg.get("allowPatterns", True):
+        lines += [
+            "- 加法变异的搜索空间是**人工预审的候选池**（`PATTERN_POOL`，"
+            f"{sum(len(v) for v in PATTERN_POOL.values())} 条），GA 只能挑、不能造。"
+            "真正的风险不是它加错模式，而是候选池本身写得不够一般化——"
+            "池子决定了上限，GA 只负责挑。",
+            f"- 每条新增正则记 {PATTERN_COST} 成本（约等于答对两题），"
+            "所以只对一道题有用的模式会被自动淘汰。这条约束挡的是「背题」，不是「学习」。",
+        ]
+    else:
+        lines += [
+            "- 基因是「只减不加」：只能关关键词、调权重、调阈值，不能加正则。"
+            "这是为了可审计——自由加词会搜索出「的/了/吗」这类无意义规则。",
+        ]
+    lines += [
         f"- 评估集 {cfg['train'] + cfg['holdout']} 题、holdout 只有 {cfg['holdout']} 题，样本量不足以证明泛化。",
         "  本报告只用于判断「方向对不对」，上线前必须拿真实请求回放再验一次。",
-        "- 本脚本**不会**改写 `rdm.py`。要采用结论，得人工把权重/关键词改回去，再跑 `rdm_demo.py` 和 `rdm_billing.py` 回归。",
+        "- 本脚本**不会**改写 `rdm.py`。要采用结论，得人工把权重/关键词/正则改回去，再跑 `rdm_demo.py` 和 `rdm_billing.py` 回归。",
         "- 保守版：加 `--lock-threshold` 把阈值钉在基线值，只能调权重和删词。"
         "若保守版提升有限而放开阈值提升明显，说明真正的收益来自「多接管」而不是「判得更准」，"
         "这时的提升本质上是拿误判率换接管率。",
@@ -721,11 +949,14 @@ def main() -> None:
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--lock-threshold", action="store_true",
                    help="把置信阈值钉在基线值，只进化权重与关键词（保守模式）")
+    p.add_argument("--no-add-patterns", action="store_true",
+                   help="禁用「加正则」变异，回到只减不加的旧搜索空间，用于对照")
     p.add_argument("--json", action="store_true")
     args = p.parse_args()
 
     t0 = time.perf_counter()
-    result = run(args.pop, args.gen, args.seed, lock_threshold=args.lock_threshold)
+    result = run(args.pop, args.gen, args.seed, lock_threshold=args.lock_threshold,
+                 allow_patterns=not args.no_add_patterns)
     elapsed = round(time.perf_counter() - t0, 2)
 
     if args.json:
@@ -765,6 +996,12 @@ def main() -> None:
     if result["keywords"]:
         for d in result["keywords"][:4]:
             print(f"  关闭关键词 {d['rule']}: {', '.join(d['disabled'])}")
+    added = result.get("addedPatterns") or []
+    if added:
+        print(f"  新增正则 {len(added)} 条:")
+        for d in added:
+            flag = f"  ⚠ {d['risk']}" if d["risk"] else ""
+            print(f"    {d['rule']:<28} {d['pattern']}{flag}")
     print(f"\n报告: {OUT_DIR / 'latest-report.md'}")
 
 

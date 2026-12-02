@@ -16,6 +16,9 @@
    防止「选对了工具但参数抽错」被算成正确。
 4. **留出集**。GA 只看 train，holdout 只在最后报告里出现。
    样本量小，这份报告的作用是「发现方向」而不是「证明提升」。
+5. **饱和检测**。平滑分有上限（1.0）。末代全体封顶且准确率没涨时，
+   适应度对权重已经没有梯度，最优个体是从一群等分个体里随便挑的——
+   这时报告会明确写「不可采用」，免得有人照着噪声去改线上配置。
 
 跑法
 ----
@@ -50,6 +53,8 @@ OUT_DIR = ROOT / "data" / "rdm_ga"
 
 WEIGHT_MIN, WEIGHT_MAX = 0.50, 1.80
 THRESHOLD_MIN, THRESHOLD_MAX = 0.55, 0.88
+# 平滑项在适应度里的权重。准确率是主导项，平滑项只负责提供梯度。
+SMOOTH_WEIGHT = 0.12
 
 # 节点 → 基础规则（直接引用 rdm 的常量，保持单一事实源）
 BASE_RULES: dict[str, list[rdm.Rule]] = {
@@ -351,9 +356,9 @@ def false_positives(g: Genome, cases: list[dict[str, Any]]) -> int:
 
 
 def fitness_of(g: Genome, cases: list[dict[str, Any]]) -> tuple[float, float]:
-    """适应度 = 准确率 + 0.12 × 平滑项。准确率仍是主导，平滑项只负责提供梯度。"""
+    """适应度 = 准确率 + 平滑项加权。准确率仍是主导，平滑项只负责提供梯度。"""
     acc, _ = evaluate(g, cases)
-    return acc + 0.12 * shaped_score(g, cases), acc
+    return acc + SMOOTH_WEIGHT * shaped_score(g, cases), acc
 
 
 # ─── GA 算子 ────────────────────────────────────────────
@@ -480,6 +485,28 @@ def run(pop_size: int, generations: int, seed: int, elite: int = 2,
     base_fp = false_positives(base, train)
     best_fp = false_positives(best_g, train)
 
+    # ── 饱和检测 ──
+    # 教训：一开始想用「末代同分个体的比例」判断，但平滑分是连续量，
+    # 个体间差在小数点后四位，几乎不会精确相等，这个判据永远不触发。
+    # 真正该问的是：**准确率涨了吗**。
+    #   - 涨了：说明找到的权重确实修好了题，差异可信；
+    #   - 没涨而适应度涨了：涨的只是「置信度余量」（平滑分），
+    #     在这份评估集上无法验证余量变大是否更鲁棒，换种子也会变，属于拟合噪声。
+    base_fit = fitness(base)[0]
+    best_fit = max(s for s, _ in pop)
+    final_scores = [s for s, _ in pop]
+    ties = sum(1 for s in final_scores if abs(s - best_fit) < 1e-6)
+    saturated = (
+        best_score <= base_score + 1e-9
+        and abs(hold_score - base_hold) <= 1e-9
+    )
+    saturation = {
+        "saturated": saturated,
+        "deltaFit": round(best_fit - base_fit, 4),
+        "ties": ties,
+        "finalPopulation": len(pop),
+    }
+
     # 基因差异
     diff_weights = []
     for key, w in best_g.weights.items():
@@ -503,6 +530,7 @@ def run(pop_size: int, generations: int, seed: int, elite: int = 2,
                  "falsePositives": best_fp,
                  "genome": best_g.to_dict()},
         "history": history,
+        "saturation": saturation,
         "weights": sorted(diff_weights, key=lambda x: -abs(x["to"] - x["from"])),
         "keywords": diff_keywords,
         "trainDetail": best_detail,
@@ -540,15 +568,33 @@ def render_report(r: dict[str, Any]) -> str:
 
     gap = n["train"] - n["holdout"]
     fp_delta = n["falsePositives"] - b["falsePositives"]
+    sat = r.get("saturation") or {}
+    # 顺序有讲究：退化必须先判。否则「holdout 掉了」也会满足「没涨」，被误报成「持平」。
     if n["holdout"] < b["holdout"]:
         verdict = "**holdout 退化，这次进化不可用**——GA 在背 train，不是学规律。"
+    elif sat.get("saturated"):
+        fit_note = (
+            f"适应度倒是涨了 {sat['deltaFit']:+.4f}，但那全部来自平滑分（置信度余量），"
+            if sat["deltaFit"] > 1e-6
+            else "适应度也没有变化，"
+        )
+        verdict = (
+            "**饱和：这次进化一道题都没修好，输出不可采用。**\n\n"
+            f"train 与 holdout 全部持平（{b['train']:.3f} → {n['train']:.3f} / "
+            f"{b['holdout']:.3f} → {n['holdout']:.3f}）。{fit_note}"
+            "不代表任何一道题判得更准了——在这份评估集上无法验证「余量更大就更鲁棒」，"
+            "换个随机种子就会得到另一套权重。\n\n"
+            "所以下面「基因差异」里列出的权重改动是**平局噪声，不是建议**，不要照着改线上配置。"
+            "要继续优化只有两条路：加更难的评估题（抬高上限），"
+            "或者放开「加正则」这类加法变异（扩大搜索空间）。"
+        )
     elif n["train"] <= b["train"] and n["holdout"] <= b["holdout"]:
         verdict = "**没有提升**。说明当前规则在这份评估集上已接近上限，或者搜索空间（只减不加）不够表达真正的改进。"
     elif gap > 0.15:
         verdict = f"train/holdout 差距 {gap:+.3f}，**过拟合迹象明显**，不要直接采用。"
     else:
         verdict = f"train 与 holdout 同向且差距仅 {gap:+.3f}，改动可以进入人工复核。"
-    if fp_delta > 0:
+    if fp_delta > 0 and not sat.get("saturated"):
         verdict += (
             f"\n\n但**代价是精度**：误接管从 {b['falsePositives']} 题涨到 {n['falsePositives']} 题，"
             f"阈值同时从 {b['threshold']} 降到 {n['threshold']}。"
@@ -566,12 +612,19 @@ def render_report(r: dict[str, Any]) -> str:
         else:
             # 平滑分 = (适应度 - 准确率) / 权重，还原成 0-1 的可读量，
             # 避免直接列适应度出现「平均 1.085」这种超过 100% 的怪数。
-            smooth = (h.get("avgFit", h["avg"]) - h["avg"]) / 0.12
+            smooth = (h.get("avgFit", h["avg"]) - h["avg"]) / SMOOTH_WEIGHT
             lines.append(f"| {h['generation']} | {h['best']:.3f} | {h['avg']:.3f} | "
                          f"{max(0.0, smooth):.3f} | {h['diversity']} | {h['activeKeywords']} |")
     lines.append("")
 
     lines += ["## 四、基因差异", ""]
+    if sat.get("saturated"):
+        lines += [
+            "> ⚠️ **本次基因差异不可采用。** train / holdout 准确率全部持平，"
+            "没有一道题因为这次改动而判对——下面的权重改动和关键词删减只是把置信度余量挪了一点，"
+            "换个随机种子就会得到另一套。",
+            "",
+        ]
     if r["weights"]:
         lines.append("| 规则 | 权重 原 → 新 |")
         lines.append("|---|---|")
@@ -696,6 +749,10 @@ def main() -> None:
     if probes:
         changed = sum(1 for p in probes if p["base"] != p["best"])
         print(f"  未见问法: {len(probes)} 道中 {changed} 道决策改变")
+    sat = result.get("saturation") or {}
+    if sat.get("saturated"):
+        print(f"\n  ⚠ 饱和：准确率零提升（适应度 {sat['deltaFit']:+.4f} 全部来自平滑分）")
+        print("    下面的权重变动是噪声，不要采用。")
     print(f"  评估个体: {result['evaluated']} 个")
     if result["weights"]:
         print("  权重变动:")

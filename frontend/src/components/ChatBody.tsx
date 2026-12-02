@@ -1,4 +1,4 @@
-import React, { useEffect, useRef } from 'react'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
 import type { ChatMessage, ChatBlock } from '../types'
 import { useChatAutoScroll } from '../hooks/useChatAutoScroll'
 import { splitViz } from '../lib/vizScript'
@@ -12,6 +12,10 @@ interface Props {
     error: string | null
     mode: string
     onSendText?: (text: string) => void
+    /** 视口中最靠上的一条提问变化时通知外部（用于大纲高亮） */
+    onActiveQuestionChange?: (qIdx: number) => void
+    /** 外部点击提问大纲 → 滚动定位到对应消息 */
+    jumpTo?: { msgIndex: number; nonce: number } | null
 }
 
 // ─── Markdown render ─────────────────────────────────
@@ -277,7 +281,7 @@ function renderBlock(block: ChatBlock, key: number, streaming = false, onSendTex
 }
 
 // ─── Message render ───────────────────────────────────
-function renderMessage(msg: ChatMessage, index: number, isStreaming: boolean, sText: string | undefined, sBlocks: ChatBlock[] | undefined, onSendText?: (t: string) => void, autoPlayViz = false): React.ReactNode {
+function renderMessage(msg: ChatMessage, index: number, isStreaming: boolean, sText: string | undefined, sBlocks: ChatBlock[] | undefined, onSendText?: (t: string) => void, autoPlayViz = false, qIdx?: number): React.ReactNode {
     const isUser = msg.role === 'user'
     if (msg.role === 'system') return null
 
@@ -318,7 +322,12 @@ function renderMessage(msg: ChatMessage, index: number, isStreaming: boolean, sT
     }
 
     return (
-        <div key={index} className={`msg-row flex mb-6 ${isUser ? 'user justify-end' : 'assistant justify-start'}`}>
+        <div
+            key={index}
+            id={'msg-' + index}
+            data-q-idx={qIdx === undefined ? undefined : qIdx}
+            className={`msg-row flex mb-6 ${isUser ? 'user justify-end' : 'assistant justify-start'}`}
+        >
             <div className="msg-wrapper flex w-full max-w-[90%] gap-3">
                 <div className={`avatar ${avatarClass}`}>{avatarText}</div>
                 <div className="msg-content min-w-0 flex-1">{content}</div>
@@ -328,13 +337,88 @@ function renderMessage(msg: ChatMessage, index: number, isStreaming: boolean, sT
 }
 
 // ─── ChatBody ─────────────────────────────────────────
-const ChatBody: React.FC<Props> = ({ messages, isStreaming, streamingText, streamingBlocks, error, mode, onSendText }) => {
+const ChatBody: React.FC<Props> = ({ messages, isStreaming, streamingText, streamingBlocks, error, mode, onSendText, onActiveQuestionChange, jumpTo }) => {
     const isEmpty = messages.length === 0 && !isStreaming
 
     const { scrollContainerRef, showScrollToBottom, bottomSpacing, scrollToBottom } = useChatAutoScroll({
         isActive: isStreaming,
         dependency: messages.length + streamingText.length + streamingBlocks.length,
     })
+
+    // ─── 提问 → 消息下标映射（大纲跳转 / 高亮用）──────────
+    const qIndexByMsg = useMemo(() => {
+        const map: Record<number, number> = {}
+        let q = 0
+        messages.forEach((m, i) => {
+            if (m.role === 'user') map[i] = q++
+        })
+        return map
+    }, [messages])
+
+    // ─── 滚动时计算当前提问（取视口顶部附近最近的一条）──
+    const activeCbRef = useRef(onActiveQuestionChange)
+    useEffect(() => { activeCbRef.current = onActiveQuestionChange }, [onActiveQuestionChange])
+
+    useEffect(() => {
+        const el = scrollContainerRef.current
+        if (!el) return
+        let raf = 0
+        const compute = () => {
+            raf = 0
+            const rows = el.querySelectorAll<HTMLElement>('[data-q-idx]')
+            if (rows.length === 0) { activeCbRef.current?.(-1); return }
+            const top = el.getBoundingClientRect().top
+            let active = 0
+            rows.forEach((row) => {
+                const r = row.getBoundingClientRect()
+                if (r.top - top <= 96) active = Number(row.dataset.qIdx)
+            })
+            activeCbRef.current?.(active)
+        }
+        const onScroll = () => {
+            if (raf) return
+            raf = requestAnimationFrame(compute)
+        }
+        el.addEventListener('scroll', onScroll, { passive: true })
+        const t = window.setTimeout(compute, 60)
+        return () => {
+            el.removeEventListener('scroll', onScroll)
+            window.clearTimeout(t)
+            if (raf) cancelAnimationFrame(raf)
+        }
+    }, [scrollContainerRef, messages.length, isStreaming])
+
+    // ─── 点击大纲 → 滚动定位并闪一下 ──────────────────
+    useEffect(() => {
+        if (!jumpTo) return
+        const el = document.getElementById('msg-' + jumpTo.msgIndex)
+        const sc = scrollContainerRef.current
+        if (!el || !sc) return
+        // 分栏布局下 scrollIntoView 定位不准：按容器坐标自己算
+        const top = el.getBoundingClientRect().top - sc.getBoundingClientRect().top + sc.scrollTop
+        sc.scrollTo({ top: Math.max(0, top - 24), behavior: 'smooth' })
+        el.classList.add('msg-flash')
+        const t = window.setTimeout(() => el.classList.remove('msg-flash'), 1400)
+        return () => window.clearTimeout(t)
+    }, [jumpTo, scrollContainerRef])
+
+    // ─── 消息区宽度自适应：过窄时退回单栏 ─────────────
+    const flowWrapRef = useRef<HTMLDivElement | null>(null)
+    const [wrapWidth, setWrapWidth] = useState(0)
+    const hasMessages = messages.length > 0
+    useEffect(() => {
+        const el = flowWrapRef.current
+        if (!el) return
+        setWrapWidth(el.clientWidth)
+        if (typeof ResizeObserver === 'undefined') return
+        const ro = new ResizeObserver((entries) => {
+            const w = entries[0]?.contentRect?.width
+            if (typeof w === 'number') setWrapWidth(w)
+        })
+        ro.observe(el)
+        return () => ro.disconnect()
+    }, [hasMessages])
+    const narrow = wrapWidth > 0 && wrapWidth < 620
 
     // Feature cards
     const utilityFeatures = [
@@ -399,16 +483,17 @@ const ChatBody: React.FC<Props> = ({ messages, isStreaming, streamingText, strea
     const lastAssistantIndex = lastMsg && lastMsg.role === 'assistant' ? messages.length - 1 : -1
 
     return (
-        <>
+        <div className="relative flex min-h-0 flex-1 flex-col">
         <div className="flex-1 overflow-y-auto min-w-0" ref={scrollContainerRef}>
-            <div className="mx-auto w-full max-w-2xl px-3 py-4 sm:px-4 sm:py-6" style={{ paddingBottom: `${bottomSpacing}px` }}>
-                <div className="flex flex-col gap-4 sm:gap-6">
+            <div className="w-full px-4 py-4 sm:px-6 sm:py-6" style={{ paddingBottom: `${bottomSpacing}px` }}>
+                <div className={`msgs-flow-wrap${narrow ? ' is-narrow' : ''}`} ref={flowWrapRef}>
+                <div className="msgs-flow">
                     {messages.map((msg, i) => {
                         const isLastAssistant = i === lastAssistantIndex && msg.role === 'assistant'
                         const showStreaming = isStreaming && isLastAssistant
                         // 只有最新一条回复的白板自动播放，历史消息保持静态
                         const autoPlayViz = i === messages.length - 1 && msg.role === 'assistant'
-                        return renderMessage(msg, i, showStreaming, showStreaming ? streamingText : undefined, showStreaming ? streamingBlocks : undefined, onSendText, autoPlayViz)
+                        return renderMessage(msg, i, showStreaming, showStreaming ? streamingText : undefined, showStreaming ? streamingBlocks : undefined, onSendText, autoPlayViz, qIndexByMsg[i])
                     })}
                     {isStreaming && lastAssistantIndex < 0 && renderMessage({ role: 'assistant', content: '' }, messages.length, true, streamingText, streamingBlocks, onSendText, true)}
                     {error && (
@@ -423,15 +508,18 @@ const ChatBody: React.FC<Props> = ({ messages, isStreaming, streamingText, strea
                         </div>
                     )}
                 </div>
+                </div>
             </div>
         </div>
+        {/* 双栏之间的通高分割线 */}
+        {!narrow && <div className="msgs-divider" aria-hidden="true" />}
         {showScrollToBottom && (
             <button className="scroll-to-bottom-btn" onClick={scrollToBottom}>
                 <svg fill="none" stroke="currentColor" viewBox="0 0 24 24" style={{ width: '1rem', height: '1rem' }}><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 14l-7 7m0 0l-7-7m7 7V3" /></svg>
                 <span>回到底部</span>
             </button>
         )}
-        </>
+        </div>
     )
 }
 

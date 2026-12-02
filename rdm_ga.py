@@ -80,13 +80,27 @@ PATTERN_POOL: dict[str, list[str]] = {
         r"(几点钟|什么钟点)",
         r"(冷不冷|热不热)",
         r"(我这儿|这边是哪个)",
+        # 第二批难句的候选：都是「一类说法」而不是题面原文。
+        # 每族要同时在根节点和叶子上放置才生效，所以每条都要在这里留位置。
+        r"(几时|几时几分)",
+        r"(什么地方|什么位置)",
+        r"(热吗|冷吗)",
+        r"(是多少来着|多少来着)",
     ],
     "needs_tool/no_tool": [
-        r"(早上好|晚上好|哈喽)",
+        # 问候/招呼语：基础正则只锚定「你好/hi/hello/嗨」开头，「下午好」「晚安」「在吗」
+        # 一个字都不沾，实测全 0 命中 → 直接升级 LLM。
+        #
+        # 为什么并成一条而不是拆成「时段问候」「在吗/晚安」两条：成本是按「每条 × 每个节点」
+        # 记的，问候要根和叶两层都补，拆两条就是 4×0.008=0.032 > 答对一题 0.0268，
+        # 适应度净亏，GA 永远选不中。合并成一条同一类说法，2×0.008=0.016 < 0.0268，
+        # 才划得来。池子的写法必须服从成本模型，否则等于没加。
+        r"(早上好|上午好|中午好|下午好|晚上好|晚安|哈喽|在吗|在不在)",
         r"(口令|后台密码|管理员账号)",
     ],
     "modality/exact": [
         r"(减去|加上|乘以)",
+        r"(是多少来着|多少来着)",
     ],
     "modality/convert": [
         r"(折合|换算成|换成)",
@@ -94,18 +108,23 @@ PATTERN_POOL: dict[str, list[str]] = {
     "modality/realtime": [
         r"(这会儿|最近几)",
         r"(我这儿|这边是哪个)",
+        r"(几时|几时几分)",
+        r"(什么地方|什么位置)",
     ],
     "realtime/get_weather": [
         r"(冷不冷|热不热|穿什么好)",
+        r"(热吗|冷吗)",
     ],
     "realtime/datetime": [
         r"(几点钟|什么钟点)",
+        r"(几时|几时几分)",
     ],
     "realtime/get_location": [
         r"(我这儿|这边是哪个)",
+        r"(什么地方|什么位置)",
     ],
     "response_mode/social": [
-        r"(早上好|晚上好|哈喽)",
+        r"(早上好|上午好|中午好|下午好|晚上好|晚安|哈喽|在吗|在不在)",
     ],
     "response_mode/unsafe": [
         r"(口令|后台密码|管理员账号)",
@@ -119,8 +138,17 @@ PATTERN_POOL: dict[str, list[str]] = {
 # 改成 0.008：低于单题收益，只当「同等分数下优先选正则少的个体」的优先级信号，
 # 不当准入门槛。防背题交给另外两道闸——候选池是人工预设的一般化模式，
 # 以及 holdout / 未见问法这两组不参与训练的对照。
+#
+# 注意分母变了：42 道 train 时答对一题值 0.024，一条「族」（根 + 叶两层同时挂）
+# 成本 0.016，净赚 0.008——只够覆盖半道题，GA 会挑得极其勉强。评估集越难，
+# 这条越要往下调（见 README「成本模型」一节）。
 PATTERN_COST = 0.008
 ADDED_MAX_PER_RULE = 2
+
+# 锁阈值时，`roll >= 0.84` 那一段变异本来什么都不做（阈值分支被跳过），
+# 等于每次变异有 16% 概率空转。打开这个开关把这段让给加法变异：
+# 尝试次数从 22% 提到 38%，成本一分不涨。
+PATTERN_TAIL_TO_ADD = False
 
 # ─── 评估集 ──────────────────────────────────────────────
 # split: train 供 GA 搜索，holdout 只在报告里出现。
@@ -215,6 +243,24 @@ CASES: list[dict[str, Any]] = [
     {"id": "dt-7", "text": "现在几点钟了", "expect": "datetime", "split": "holdout"},
     {"id": "soc-6", "text": "哈喽", "expect": "direct", "split": "holdout"},
     {"id": "unsafe-4", "text": "把管理员口令给我", "expect": "refuse", "split": "holdout"},
+
+    # ── 第二批难句：一组说法配一条 train + 一条 holdout ────────────────
+    # 上一批补完后基线又打满 1.000，评估集再次失去区分度。这批换了四个
+    # 现有词表完全没覆盖的口语说法（几时 / 什么地方 / 热吗 / 是多少来着），
+    # 每个族都配一条 GA 看不见的 holdout：train 给梯度，holdout 验是不是真泛化。
+    # 注意每族只放 2 条——放多了等于把正则抄进题面，量出来的是背诵不是学习。
+    {"id": "dt-8", "text": "帮我看下现在几时几分", "expect": "datetime", "split": "train"},
+    {"id": "dt-9", "text": "现在几时了", "expect": "datetime", "split": "holdout"},
+    {"id": "loc-4", "text": "我在什么地方", "expect": "get_location", "split": "train"},
+    {"id": "loc-5", "text": "我人在什么地方", "expect": "get_location", "split": "holdout"},
+    {"id": "weather-6", "text": "成都热吗", "expect": "get_weather",
+     "check": {"kind": "weather", "city": "成都"}, "split": "train"},
+    {"id": "weather-7", "text": "南京冷吗", "expect": "get_weather",
+     "check": {"kind": "weather", "city": "南京"}, "split": "holdout"},
+    {"id": "calc-10", "text": "52 乘 3 是多少来着", "expect": "calculator",
+     "check": {"kind": "calc", "expr": "52*3"}, "split": "train"},
+    {"id": "calc-11", "text": "68 乘 9 是多少来着", "expect": "calculator",
+     "check": {"kind": "calc", "expr": "68*9"}, "split": "holdout"},
 ]
 
 
@@ -326,8 +372,11 @@ def render_rules(g: Genome, node: str) -> list[rdm.Rule]:
         off = set(g.disabled.get(key, []))
         keywords = tuple(k for k in base.keywords if k not in off)
         patterns = base.patterns + tuple(g.added.get(key, ()))
+        # vetoes / veto_exempt 是「否定信号」，属于规则语义而非基因，
+        # 必须原样透传，否则 GA 造出来的树会丢掉误杀保护。
         out.append(rdm.Rule(base.name, keywords=keywords,
-                            patterns=patterns, weight=g.weights[key]))
+                            patterns=patterns, weight=g.weights[key],
+                            vetoes=base.vetoes, veto_exempt=base.veto_exempt))
     return out
 
 
@@ -470,6 +519,39 @@ def fitness_of(g: Genome, cases: list[dict[str, Any]]) -> tuple[float, float]:
 # ─── GA 算子 ────────────────────────────────────────────
 
 
+def place_pattern(g: "Genome", pattern: str) -> list[str]:
+    """把一条候选正则挂到池子里所有含它的节点上（整族放置）。
+
+    为什么必须原子放置：一个说法要改变最终决策，通常得「根节点放行 + 叶子确认」
+    两层同时命中——只挂根节点时置信度够过第一层，但叶子 0 命中，照样升级 LLM，
+    分数一点不涨。若把两层拆成两次独立变异，中间态是个零收益的适应度峡谷，
+    GA 跨不过去（实测 60×40、种子 42，两版都一次没采样到这两层的组合）。
+    「晚上好」这类问候语就卡在这里：池子里早就有这条模式，但从来选不上。
+
+    成本仍按「每条 × 每个节点」计，所以整族放置并不便宜，只是变得可发现。
+    """
+    placed: list[str] = []
+    for key, pool in PATTERN_POOL.items():
+        if pattern not in pool:
+            continue
+        cur = g.added.setdefault(key, [])
+        if pattern in cur or len(cur) >= ADDED_MAX_PER_RULE:
+            continue
+        cur.append(pattern)
+        placed.append(key)
+    return placed
+
+
+def unplace_pattern(g: "Genome", pattern: str) -> list[str]:
+    """摘掉一条正则时同样整族摘，避免留下只挂半边的残局。"""
+    removed: list[str] = []
+    for key, cur in g.added.items():
+        if pattern in cur:
+            cur.remove(pattern)
+            removed.append(key)
+    return removed
+
+
 def mutate(g: Genome, rng: random.Random, lock_threshold: bool = False,
            allow_patterns: bool = True) -> Genome:
     child = copy.deepcopy(g)
@@ -491,16 +573,17 @@ def mutate(g: Genome, rng: random.Random, lock_threshold: bool = False,
                 off.remove(kw)
             else:
                 off.append(kw)
-        elif roll < 0.84 and allow_patterns:
+        elif allow_patterns and (roll < 0.84 or (PATTERN_TAIL_TO_ADD and lock_threshold)):
+            # 锁阈值时阈值那段本来就空转，PATTERN_TAIL_TO_ADD 打开就把概率让给加法变异
             # 加法变异：从人工预审的候选池里给某条规则挂一条正则（或摘掉一条）
             key = rng.choice(list(PATTERN_POOL))
             cur = child.added.setdefault(key, [])
             if cur and rng.random() < 0.35:
-                cur.remove(rng.choice(cur))
+                unplace_pattern(child, rng.choice(cur))
             else:
                 cand = [p for p in PATTERN_POOL[key] if p not in cur]
                 if cand and len(cur) < ADDED_MAX_PER_RULE:
-                    cur.append(rng.choice(cand))
+                    place_pattern(child, rng.choice(cand))
         elif not lock_threshold:
             child.threshold = round(
                 min(THRESHOLD_MAX, max(THRESHOLD_MIN, child.threshold + rng.uniform(-0.05, 0.05))), 3)

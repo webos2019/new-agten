@@ -85,16 +85,16 @@ const Header: React.FC<Props> = ({ mode, onSetMode, hasMessages, onRegenerate, v
         : mode === 'utility-skill' ? '实用工具模式' : '文件与天气模式'
     return (
         <header className="header flex shrink-0 items-center justify-between px-3 py-2 relative z-10 sm:px-4 sm:py-3">
-            <div className="flex items-center gap-2 sm:gap-3">
+            <div className="flex shrink-0 items-center gap-2 sm:gap-3">
                 <div className="header-icon">&lt;/&gt;</div>
-                <div>
+                <div className="min-w-0">
                     <h1 className="header-title">AI 助手</h1>
-                    <p className="header-subtitle hidden sm:block">{subtitle}</p>
+                    <p className="header-subtitle hidden truncate sm:block">{subtitle}</p>
                 </div>
             </div>
-            <div className="flex items-center gap-1.5 sm:gap-2 relative z-10">
+            <div className="header-toolbar relative z-10 flex shrink-0 items-center gap-1.5 sm:gap-2">
                 {/* 视图切换 */}
-                <div className="mode-selector flex overflow-hidden rounded-md">
+                <div className="mode-selector flex shrink-0 overflow-hidden rounded-md">
                     {VIEW_TABS.map(tab => (
                         <button
                             key={tab.id}
@@ -105,7 +105,7 @@ const Header: React.FC<Props> = ({ mode, onSetMode, hasMessages, onRegenerate, v
                     ))}
                 </div>
                 {view === 'chat' && (
-                    <div className="mode-selector flex overflow-hidden rounded-md">
+                    <div className="mode-selector flex shrink-0 overflow-hidden rounded-md">
                         <button
                             className={`mode-btn px-2.5 py-1.5 text-xs sm:px-3 ${mode === 'utility-skill' ? 'active' : ''}`}
                             onClick={() => onSetMode('utility-skill')}

@@ -363,9 +363,12 @@ async def health():
 
 if __name__ == "__main__":
     import uvicorn
+    # 默认不开热重载: reload 会 spawn 子进程, 在虚拟环境/多 Python 共存的机器上
+    # 子进程可能拿到全局解释器导致依赖缺失; 日常跑也用不到 (改 .env 本来就要重启)。
+    # 开发时想热重载: set APP_RELOAD=1
     uvicorn.run(
         "app:app",
         host="0.0.0.0",
         port=8000,
-        reload=True,
+        reload=os.getenv("APP_RELOAD", "0") == "1",
     )

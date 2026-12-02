@@ -79,7 +79,7 @@ const ConversationSidebar: React.FC<Props> = ({
 
     // 展开态 — DeepSeek 风格固定侧边栏
     return (
-        <aside className="conv-sidebar flex flex-col border-r border-[var(--cyan-border)] bg-gradient-to-b from-[var(--bg-surface)] to-[var(--bg-base)] transition-all">
+        <aside className="conv-sidebar flex flex-col border-r border-[var(--cyan-border)] bg-transparent transition-all">
             {/* 顶部: 折叠 + 新建对话 */}
             <div className="flex items-center gap-2 border-b border-[var(--cyan-border)] p-3">
                 <button

@@ -11,13 +11,19 @@ echo ============================================================
 echo.
 
 REM ---------- 环境自检 ----------
-where python >nul 2>&1
-if errorlevel 1 (
-    echo [错误] 未找到 python，请先安装 Python 并加入 PATH
-    echo.
-    pause
-    exit /b 1
+set "PYEXE=python"
+if exist ".venv\Scripts\python.exe" (
+    set "PYEXE=.venv\Scripts\python.exe"
+) else (
+    where python >nul 2>&1
+    if errorlevel 1 (
+        echo [错误] 未找到 python，请先安装 Python 并加入 PATH
+        echo.
+        pause
+        exit /b 1
+    )
 )
+echo       解释器: %PYEXE%
 
 if not exist ".env" (
     echo [警告] 未找到 .env，请先复制 .env.example 为 .env 并填入 DEEPSEEK_API_KEY
@@ -62,8 +68,12 @@ echo [3/3] 启动服务: http://localhost:8000   （按 Ctrl+C 停止）
 echo       浏览器将在几秒后自动打开
 echo.
 start "" cmd /c "timeout /t 4 >nul & start http://localhost:8000"
-python app.py
 
+:serve
+%PYEXE% app.py
+set "EXITCODE=%errorlevel%"
 echo.
-echo 服务已停止。
-pause
+echo [守护] 服务已退出 (代码 %EXITCODE%) 3 秒后自动重启...
+echo        要彻底停止：直接关闭本窗口，或连按两次 Ctrl+C
+timeout /t 3 /nobreak >nul
+goto serve

@@ -12,8 +12,8 @@ KnowledgeBase — 知识库向量存储 + 文档分块 + 语义搜索
 设计要点:
 - 文档分块: 按字符数滑窗切割 (chunk_size=500, overlap=50)
 - 向量化: embedding.py 批量转向量 (hash 模式默认, 零 API key)
-- 搜索: 混合检索 = Chroma 向量召回 (HNSW ANN)
-        + 关键词召回 (中英分词重合度) 加权融合, 补足纯向量在中文场景的漏召
+- 搜索: 混合检索 = Chroma 向量召回 (HNSW ANN) + BM25 关键词召回, 补足纯向量在中文场景的漏召,
+        默认 RRF 名次融合 (RAG_FUSION_MODE=linear 可切回老的加权融合)
 - 多查询融合: search_multi 支持原始问题 + 检索变体多路召回 (kb_qa 的 LLM 查询扩展),
         每路独立检索、同一分块取最大分, 分数尺度与单查询一致
 - 近重复抑制: 已选证据块 token Jaccard >= RAG_NEAR_DUP_JACCARD (默认 0.8) 的候选跳过,
@@ -25,10 +25,12 @@ KnowledgeBase — 知识库向量存储 + 文档分块 + 语义搜索
 from __future__ import annotations
 
 import hashlib
+import math
 import os
 import re
 import time
 import uuid
+from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -57,6 +59,17 @@ FUSED_THRESHOLD = 0.15          # 融合分最终门控 (加权融合天然低�
 NEAR_DUP_JACCARD = float(os.getenv("RAG_NEAR_DUP_JACCARD", "0.8") or 0.8)  # 近重复抑制阈值
 MAX_INJECT_RESULTS = 3          # 注入模型上下文的上限
 MAX_INJECT_CHARS = 500          # 单条注入文本上限
+
+# ─── 融合策略 ──────────────────────────────────────────
+# rrf    : BM25 关键词召回 + 向量召回, 用 RRF 按排名融合 (默认)
+# linear : 老行为, 关键词覆盖率 + 向量分按 HYBRID_ALPHA 线性加权
+FUSION_MODE = (os.getenv("RAG_FUSION_MODE", "rrf") or "rrf").strip().lower()
+RRF_K = int(os.getenv("RAG_RRF_K", "60") or 60)          # RRF 平滑常数 (原论文取 60)
+BM25_K1 = float(os.getenv("RAG_BM25_K1", "1.5") or 1.5)  # 词频饱和参数
+BM25_B = float(os.getenv("RAG_BM25_B", "0.75") or 0.75)  # 文档长度归一化强度
+
+# 中文虚词: 双字组以它们结尾时丢该组 (跨词产物), 详见 _token_list
+_ZH_STOP_SUFFIX = frozenset("的了着过是在和与及等有为对把被从到给让使得都还要会可就而并或之其这那吗呢吧啊")
 
 
 # ─── 数据结构 ──────────────────────────────────────────
@@ -153,6 +166,11 @@ class KnowledgeBaseStore:
         self._ns_embedding_model: dict[str, str | None] = {}
         # chunk_id -> 关键词 token 集合 (混合检索用, 分块文本不变可安全复用)
         self._token_cache: dict[str, set[str]] = {}
+        # chunk_id -> 词频 / token 长度 (BM25 统计, 同上可复用)
+        self._tf_cache: dict[str, Counter] = {}
+        self._dl_cache: dict[str, int] = {}
+        # namespace -> ((分块数, 总字符数), df 表, N, avgdl)
+        self._bm25_cache: dict[str, tuple[tuple[int, int], Counter, int, float]] = {}
 
     # ─── Namespace 模型标识追踪 ────────────────────────
 
@@ -281,20 +299,40 @@ class KnowledgeBaseStore:
     # ─── 关键词检索 (混合召回用) ──────────────────────
 
     @staticmethod
-    def _tokenize(text: str) -> set[str]:
-        """中英混合分词: 中文单字 + 双字组, 英文/数字按词 (长度≥2)。"""
+    def _token_list(text: str, include_single: bool = True) -> list[str]:
+        """
+        中英混合分词 (保留重复, 供 BM25 统计词频): 中文单字 + 双字组, 英文/数字按词 (长度≥2)。
+
+        include_single=False 时只出词组 (双字组 + 英文词): BM25 用这套。
+        单字在中文里几乎处处命中 ("公""司""年"), 会让 BM25 给无关问题打出虚高分。
+
+        双字组若以虚词结尾则丢弃 ("制造的" → 会切出 "造的" 这种跨词片段,
+        它的 df 很小、idf 反而很高, 会让 BM25 打出虚假高分)。
+        只砍后缀不砍前缀: "中国""上市" 这类真词必须留着。
+        """
         if not text:
-            return set()
-        tokens: set[str] = set()
+            return []
+        toks: list[str] = []
         for word in re.findall(r"[a-zA-Z0-9_]+", text.lower()):
             if len(word) >= 2:
-                tokens.add(word)
+                toks.append(word)
         for seg in re.findall(r"[\u4e00-\u9fff]+", text):
             for i, ch in enumerate(seg):
-                tokens.add(ch)
-                if i + 1 < len(seg):
-                    tokens.add(seg[i:i + 2])
-        return tokens
+                if include_single:
+                    toks.append(ch)
+                if i + 1 < len(seg) and seg[i + 1] not in _ZH_STOP_SUFFIX:
+                    toks.append(seg[i:i + 2])
+        return toks
+
+    @staticmethod
+    def _bm25_tokens(text: str) -> list[str]:
+        """BM25 专用分词: 只要词组, 不要单字"""
+        return KnowledgeBaseStore._token_list(text, include_single=False)
+
+    @staticmethod
+    def _tokenize(text: str) -> set[str]:
+        """去重后的 token 集合 (覆盖率打分 / 近重复判定用)"""
+        return set(KnowledgeBaseStore._token_list(text))
 
     @staticmethod
     def _keyword_score(query_tokens: set[str], text_tokens: set[str]) -> float:
@@ -315,6 +353,88 @@ class KnowledgeBaseStore:
             toks = self._tokenize(chunk.text)
             self._token_cache[chunk.chunk_id] = toks
         return toks
+
+    # ─── BM25 关键词召回 (RRF 融合的两路之一) ────────────
+
+    def _chunk_tf(self, chunk: KnowledgeChunk) -> Counter:
+        """分块词频 (含重复, 惰性缓存)"""
+        tf = self._tf_cache.get(chunk.chunk_id)
+        if tf is None:
+            tf = Counter(self._bm25_tokens(chunk.text or ""))
+            self._tf_cache[chunk.chunk_id] = tf
+        return tf
+
+    def _chunk_len(self, chunk: KnowledgeChunk) -> int:
+        """分块 token 长度 (BM25 的 dl, 惰性缓存)"""
+        dl = self._dl_cache.get(chunk.chunk_id)
+        if dl is None:
+            dl = sum(self._chunk_tf(chunk).values())
+            self._dl_cache[chunk.chunk_id] = dl
+        return dl
+
+    def _bm25_stats(
+        self, namespace: str, ns: dict[str, KnowledgeChunk]
+    ) -> tuple[Counter, int, float]:
+        """
+        namespace 级 BM25 统计: (df 表, 文档数 N, 平均长度 avgdl)。
+
+        用 (分块数, 总字符数) 做失效判断: 上传/删除文档会让缓存自动重建,
+        不必在每个写入口手动打脏标记。
+        """
+        key = (len(ns), sum(len(c.text or "") for c in ns.values()))
+        cached = self._bm25_cache.get(namespace)
+        if cached and cached[0] == key:
+            return cached[1], cached[2], cached[3]
+
+        df: Counter = Counter()
+        total_len = 0
+        for chunk in ns.values():
+            df.update(self._chunk_tf(chunk).keys())
+            total_len += self._chunk_len(chunk)
+        n_docs = len(ns)
+        avgdl = (total_len / n_docs) if n_docs else 0.0
+        self._bm25_cache[namespace] = (key, df, n_docs, avgdl)
+        return df, n_docs, avgdl
+
+    def _bm25_query_scores(
+        self, namespace: str, ns: dict[str, KnowledgeChunk], queries: list[str]
+    ) -> dict[str, float]:
+        """
+        多查询 BM25 召回: 每个查询独立打分, 同一分块取最大分。
+
+        idf = ln(1 + (N - df + 0.5) / (df + 0.5))  # 平滑, 恒正
+        score = Σ idf * tf*(k1+1) / (tf + k1*(1 - b + b*dl/avgdl))
+        """
+        df, n_docs, avgdl = self._bm25_stats(namespace, ns)
+        if not n_docs or avgdl <= 0:
+            return {}
+
+        scores: dict[str, float] = {}
+        for q in queries:
+            q_tokens = set(self._bm25_tokens(q))
+            if not q_tokens:
+                continue
+            # 只有出现在库里的查询词才需要算 idf, 其余 tf=0 直接跳过
+            weighted = {t: df[t] for t in q_tokens if df.get(t, 0) > 0}
+            if not weighted:
+                continue
+            for cid, chunk in ns.items():
+                tf = self._chunk_tf(chunk)
+                dl = self._chunk_len(chunk)
+                if dl <= 0:
+                    continue
+                score = 0.0
+                for token, dfi in weighted.items():
+                    f = tf.get(token, 0)
+                    if not f:
+                        continue
+                    idf = math.log(1.0 + (n_docs - dfi + 0.5) / (dfi + 0.5))
+                    score += idf * (f * (BM25_K1 + 1.0)) / (
+                        f + BM25_K1 * (1.0 - BM25_B + BM25_B * dl / avgdl)
+                    )
+                if score > scores.get(cid, 0.0):
+                    scores[cid] = score
+        return scores
 
     @staticmethod
     def _split_sentences(text: str) -> list[str]:
@@ -490,9 +610,11 @@ class KnowledgeBaseStore:
           规则抽取见 kb_qa._extract_title_filter); 匹配不到任何文档时返回空,
           由调用方决定是否回退全库检索
         - 向量召回: 每个查询独立 Chroma HNSW ANN, 同一分块取各查询最大分
-        - 关键词召回: 每个查询独立分词打分, 同样取最大分
-        - 两路候选按 HYBRID_ALPHA 加权融合, 融合分 >= FUSED_THRESHOLD 才返回
-          (每路取最大分, 融合分尺度与单查询检索一致, G2 阈值语义不变)
+        - 关键词召回: rrf 模式用 BM25 (idf + 词频饱和 + 长度归一化), 每查询独立打分取最大分;
+          linear 模式用关键词覆盖率
+        - 融合: rrf 模式按两路名次做 RRF (1/(k+rank)) 排序, 但对外 score 仍是
+          HYBRID_ALPHA 加权混合分, 保证 G2 门控阈值尺度不变;
+          linear 模式维持老行为 (加权分既是排序分也是门控分)
         - 近重复抑制: 与已选块 token Jaccard >= NEAR_DUP_JACCARD 的候选跳过,
           保证证据多样性; 检索结果不足 limit 时继续向下补齐
         - embedding 不可用或失败时自动降级为纯关键词检索
@@ -545,43 +667,70 @@ class KnowledgeBaseStore:
                     if score > vector_scores.get(cid, 0.0):
                         vector_scores[cid] = score
 
-        # ── 路线 2: 关键词召回 (每查询独立打分, 同块取最大分) ──
+        # ── 路线 2: 关键词召回 ──
+        # rrf 模式: BM25 (idf + 词频饱和 + 长度归一化), 原始分按批次最高分归一化到 0~1
+        # linear 模式: 老行为, 关键词覆盖率打分
         keyword_scores: dict[str, float] = {}
-        for q in qs:
-            query_tokens = self._tokenize(q)
-            if not query_tokens:
-                continue
-            for chunk in ns.values():
-                if not chunk.text:
+        if FUSION_MODE == "rrf":
+            bm25_raw = self._bm25_query_scores(namespace, ns, qs)
+            max_bm25 = max(bm25_raw.values()) if bm25_raw else 0.0
+            if max_bm25 > 0:
+                keyword_scores = {cid: s / max_bm25 for cid, s in bm25_raw.items()}
+        else:
+            for q in qs:
+                query_tokens = self._tokenize(q)
+                if not query_tokens:
                     continue
-                ks = self._keyword_score(query_tokens, self._chunk_tokens(chunk))
-                if ks < KEYWORD_CANDIDATE_SCORE:
-                    continue
-                if ks > keyword_scores.get(chunk.chunk_id, 0.0):
-                    keyword_scores[chunk.chunk_id] = ks
+                for chunk in ns.values():
+                    if not chunk.text:
+                        continue
+                    ks = self._keyword_score(query_tokens, self._chunk_tokens(chunk))
+                    if ks < KEYWORD_CANDIDATE_SCORE:
+                        continue
+                    if ks > keyword_scores.get(chunk.chunk_id, 0.0):
+                        keyword_scores[chunk.chunk_id] = ks
 
         # ── 融合排序 ──
+        # 分数有两个用途, 必须分开:
+        #   gate 分: 与单路同尺度 (0~1) 的可解释混合分 → 决定过不过 FUSED_THRESHOLD,
+        #            kb_qa 的 G2 门控阈值语义因此保持不变
+        #   sort 分: rrf 模式用 RRF 名次融合 (1/(k+rank)), 只决定排序;
+        #            linear 模式直接拿 gate 分排序 (老行为)
+        rrf_scores: dict[str, float] = {}
+        if FUSION_MODE == "rrf":
+            for rank, (cid, _s) in enumerate(
+                sorted(vector_scores.items(), key=lambda kv: kv[1], reverse=True), start=1
+            ):
+                rrf_scores[cid] = rrf_scores.get(cid, 0.0) + 1.0 / (RRF_K + rank)
+            for rank, (cid, _s) in enumerate(
+                sorted(keyword_scores.items(), key=lambda kv: kv[1], reverse=True), start=1
+            ):
+                rrf_scores[cid] = rrf_scores.get(cid, 0.0) + 1.0 / (RRF_K + rank)
+
         # 按 namespace 插入顺序遍历候选: 同分时顺序稳定可复现 (set 遍历顺序随机)
         candidate_ids = set(vector_scores) | set(keyword_scores)
-        fused: list[tuple[KnowledgeChunk, float]] = []
+        fused: list[tuple[KnowledgeChunk, float, float]] = []
         for cid, chunk in ns.items():
             if cid not in candidate_ids:
                 continue
             if allowed_doc_ids is not None and chunk.doc_id not in allowed_doc_ids:
                 continue
-            fused_score = (
+            gate_score = (
                 HYBRID_ALPHA * vector_scores.get(cid, 0.0)
                 + (1.0 - HYBRID_ALPHA) * keyword_scores.get(cid, 0.0)
             )
-            if fused_score >= FUSED_THRESHOLD:
-                fused.append((chunk, fused_score))
+            if gate_score < FUSED_THRESHOLD:
+                continue
+            sort_score = rrf_scores.get(cid, 0.0) if rrf_scores else gate_score
+            fused.append((chunk, gate_score, sort_score))
 
-        fused.sort(key=lambda pair: pair[1], reverse=True)
+        fused.sort(key=lambda item: (-item[2], -item[1]))
+        ranked: list[tuple[KnowledgeChunk, float]] = [(c, g) for c, g, _ in fused]
 
         # ── 近重复抑制 (证据多样性) + 补齐 ──
         selected: list[tuple[KnowledgeChunk, float]] = []
         selected_tokens: list[set[str]] = []
-        for chunk, score in fused:
+        for chunk, score in ranked:
             if len(selected) >= limit:
                 break
             toks = self._chunk_tokens(chunk)
@@ -597,12 +746,17 @@ class KnowledgeBaseStore:
             selected.append((chunk, score))
             selected_tokens.append(toks)
 
+        # RRF 排序与 gate 分不同源, 会出现"后一名分数反而更高"的倒挂;
+        # 对外 score 做前缀最小化 (只影响展示与日志, 首条即 top_score, 门控不变)
         results: list[KnowledgeSearchResult] = []
+        prev = float("inf")
         for chunk, score in selected:
+            shown = min(score, prev)
+            prev = shown
             doc = docs.get(chunk.doc_id)
             results.append(KnowledgeSearchResult(
                 chunk=chunk,
-                score=score,
+                score=shown,
                 doc_title=doc.title if doc else "",
             ))
         return results
@@ -684,6 +838,10 @@ class KnowledgeBaseStore:
         for cid in to_remove:
             del ns[cid]
             self._token_cache.pop(cid, None)
+            self._tf_cache.pop(cid, None)
+            self._dl_cache.pop(cid, None)
+        if to_remove:
+            self._bm25_cache.pop(namespace, None)
 
         # 删除文档元数据
         del docs[doc_id]
@@ -737,6 +895,19 @@ kb_store = KnowledgeBaseStore(
     persistence=get_persistence(),
     chroma=get_chroma_store(),
 )
+
+
+def search_strategy_tag() -> str:
+    """
+    检索策略指纹。
+
+    放进答案缓存 key: 改融合模式 / RRF k / BM25 参数后, 旧缓存自动失效,
+    不会出现"改了检索逻辑但答案还是老的"。
+    """
+    if FUSION_MODE == "rrf":
+        # v2: BM25 只对词组 (双字组/英文词) 计分, 排除单字假匹配
+        return f"rrf-v2-k{RRF_K}-k1{BM25_K1}-b{BM25_B}"
+    return f"linear-a{HYBRID_ALPHA}"
 
 
 # ─── Namespace 工具 ────────────────────────────────────

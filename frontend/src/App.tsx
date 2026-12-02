@@ -3,6 +3,8 @@ import Header, { type View } from './components/Header'
 import ChatBody from './components/ChatBody'
 import Footer from './components/Footer'
 import ConversationSidebar from './components/ConversationSidebar'
+import QuestionOutline from './components/QuestionOutline'
+import ArtifactPanel from './components/ArtifactPanel'
 import ErrorBoundary from './components/ErrorBoundary'
 import KnowledgeBase from './components/KnowledgeBase'
 import KbQA from './components/KbQA'
@@ -22,6 +24,18 @@ export default function App() {
     const [uploadedFiles, setUploadedFiles] = useState<UploadedFile[]>([])
     const [atRefs, setAtRefs] = useState<AtReference[]>(atReferences)
     const [sidebarCollapsed, setSidebarCollapsed] = useState(false)
+    const [panelCollapsed, setPanelCollapsed] = useState(false)
+    // 提问大纲
+    const [outlineCollapsed, setOutlineCollapsed] = useState(false)
+    const [outlineActive, setOutlineActive] = useState(-1)
+    const [jumpTarget, setJumpTarget] = useState<{ msgIndex: number; nonce: number } | null>(null)
+    const jumpNonce = useRef(0)
+    const autoHydratedRef = useRef(false)
+
+    const handleJumpToQuestion = useCallback((msgIndex: number) => {
+        jumpNonce.current += 1
+        setJumpTarget({ msgIndex, nonce: jumpNonce.current })
+    }, [])
 
     const chat = useChat()
     const conversations = useConversations()
@@ -42,6 +56,20 @@ export default function App() {
             })
             .catch(() => {})
     }, [])
+
+    // ─── 刷新页面后自动恢复上次选中的会话 ─────────────
+    useEffect(() => {
+        if (autoHydratedRef.current) return
+        if (!conversations.selectedId || conversations.isDraft) return
+        if (chat.messages.length > 0 || chat.isStreaming) return
+        autoHydratedRef.current = true
+        let cancelled = false
+        ;(async () => {
+            const data = await conversations.selectConversation(conversations.selectedId)
+            if (!cancelled && data) chat.hydrate(data)
+        })()
+        return () => { cancelled = true }
+    }, [conversations.selectedId, conversations.isDraft, chat.messages.length, chat.isStreaming])
 
     // Expose setMode and clearMessages for slash commands
     useEffect(() => {
@@ -169,6 +197,17 @@ export default function App() {
                 onRename={conversations.renameConversation}
             />
 
+            {/* 左侧第二栏 — 提问大纲 */}
+            {view === 'chat' && (
+                <QuestionOutline
+                    messages={chat.messages}
+                    activeIndex={outlineActive}
+                    collapsed={outlineCollapsed}
+                    onToggleCollapse={() => setOutlineCollapsed(!outlineCollapsed)}
+                    onJump={handleJumpToQuestion}
+                />
+            )}
+
             {/* 右侧主区域 — 宽度为左侧会话栏的 2 倍 */}
             <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
                 <Header
@@ -217,6 +256,8 @@ export default function App() {
                             error={chat.error}
                             mode={mode}
                             onSendText={(t) => handleSend(t, null)}
+                            onActiveQuestionChange={setOutlineActive}
+                            jumpTo={jumpTarget}
                         />
                         <Footer
                             isStreaming={chat.isStreaming}
@@ -236,6 +277,16 @@ export default function App() {
                     </>
                 )}
             </div>
+
+            {/* 右侧第三栏 — 产物与附件 */}
+            {view === 'chat' && (
+                <ArtifactPanel
+                    messages={chat.messages}
+                    isStreaming={chat.isStreaming}
+                    collapsed={panelCollapsed}
+                    onToggleCollapse={() => setPanelCollapsed(!panelCollapsed)}
+                />
+            )}
         </div>
     )
 }

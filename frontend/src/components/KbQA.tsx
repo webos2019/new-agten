@@ -63,6 +63,12 @@ interface QAResponse {
     elapsedMs?: number
     retrievalMs?: number
     llmMs?: number
+    /** 拒答时的可操作提示: 库里有哪些文档、可以怎么问 */
+    hints?: {
+        emptyKb?: boolean
+        documents?: { title: string; chunks: number }[]
+        suggestions?: string[]
+    }
 }
 
 interface LCResponse {
@@ -432,9 +438,9 @@ const KbQA: React.FC<Props> = ({ sessionId }) => {
                                         <div className="kbqa-answer-text">{turn.error}</div>
                                     </div>
                                 ) : turn.mode === 'compare' && turn.compare ? (
-                                    <CompareResultView compare={turn.compare} />
+                                    <CompareResultView compare={turn.compare} onAsk={ask} />
                                 ) : turn.result ? (
-                                    <AnswerCard result={turn.result} />
+                                    <AnswerCard result={turn.result} onAsk={ask} />
                                 ) : null}
                             </div>
                         </div>
@@ -509,8 +515,10 @@ const CopyButton: React.FC<{ text: string }> = ({ text }) => {
 }
 
 /** 单引擎答案卡片 (标准框架 / LangChain / 智能路由-web 共用) */
-const AnswerCard: React.FC<{ result: QAResponse; engineLabel?: string; winner?: boolean }> = ({ result, engineLabel, winner }) => {
+const AnswerCard: React.FC<{ result: QAResponse; engineLabel?: string; winner?: boolean; onAsk?: (q: string) => void }> = ({ result, engineLabel, winner, onAsk }) => {
     const isWeb = result.source === 'web'
+    const hints = result.hints
+    const hasHints = !!hints && ((hints.documents?.length ?? 0) > 0 || (hints.suggestions?.length ?? 0) > 0)
     return (
         <div className={`kbqa-answer-card ${result.grounded ? (isWeb ? 'web' : 'ok') : 'no'}${winner ? ' winner' : ''}`}>
             <div className="kbqa-answer-status">
@@ -537,6 +545,34 @@ const AnswerCard: React.FC<{ result: QAResponse; engineLabel?: string; winner?: 
                 <CopyButton text={result.answer} />
             </div>
             {!result.grounded && <div className="kbqa-answer-reason">{result.reason}</div>}
+            {!result.grounded && hasHints && (
+                <div className="kbqa-hint-box">
+                    {hints?.emptyKb ? (
+                        <div className="kbqa-hint-text">
+                            知识库还是空的 —— 先到「知识库」页上传文档，再来提问。
+                        </div>
+                    ) : (
+                        <>
+                            <div className="kbqa-hint-text">
+                                当前知识库有 {hints?.documents?.length ?? 0} 个文档：
+                                {(hints?.documents || []).map(d => `《${d.title}》`).join('、')}
+                            </div>
+                            {(hints?.suggestions?.length ?? 0) > 0 && (
+                                <div className="kbqa-hint-suggestions">
+                                    {(hints?.suggestions || []).map((s, i) => (
+                                        <button
+                                            key={i}
+                                            className="kbqa-suggestion"
+                                            onClick={() => onAsk?.(s)}
+                                            disabled={!onAsk}
+                                        >{s}</button>
+                                    ))}
+                                </div>
+                            )}
+                        </>
+                    )}
+                </div>
+            )}
             {!result.grounded && result.webFallback?.tried && result.webFallback.error && (
                 <div className="kbqa-answer-reason web">
                     已尝试网络检索兜底，但未能成功：{result.webFallback.error}
@@ -599,7 +635,7 @@ const LoadingIndicator: React.FC<{ label: string }> = ({ label }) => {
 }
 
 /** 双引擎对比视图: 左右并排 + 胜者高亮 */
-const CompareResultView: React.FC<{ compare: CompareResponse }> = ({ compare }) => {
+const CompareResultView: React.FC<{ compare: CompareResponse; onAsk?: (q: string) => void }> = ({ compare, onAsk }) => {
     const p = compare.primary
     const l = normalizeLC(compare.langchain)
     const diff = (typeof p.elapsedMs === 'number' && typeof l.elapsedMs === 'number')
@@ -619,8 +655,8 @@ const CompareResultView: React.FC<{ compare: CompareResponse }> = ({ compare }) 
                 {!compare.faster && <span>对比完成</span>}
             </div>
             <div className="kbqa-compare-grid">
-                <AnswerCard result={p} engineLabel="标准框架" winner={compare.faster === 'primary'} />
-                <AnswerCard result={l} engineLabel="LangChain" winner={compare.faster === 'langchain'} />
+                <AnswerCard result={p} engineLabel="标准框架" winner={compare.faster === 'primary'} onAsk={onAsk} />
+                <AnswerCard result={l} engineLabel="LangChain" winner={compare.faster === 'langchain'} onAsk={onAsk} />
             </div>
         </div>
     )

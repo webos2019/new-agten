@@ -35,11 +35,9 @@ class ErrorBoundary extends React.Component<Props, State> {
     componentDidCatch(error: Error, errorInfo: React.ErrorInfo) {
         console.error('[ErrorBoundary] 组件渲染崩溃:', error)
         console.error('[ErrorBoundary] 组件栈:', errorInfo.componentStack)
-        // 上报到错误监测系统
-        try {
-            const { reportReactError } = require('../lib/errorMonitor')
-            reportReactError(error, errorInfo.componentStack)
-        } catch { /* ignore */ }
+        // 注意: 这里原本有一句 require('../lib/errorMonitor') 做的错误上报,
+        // 但该模块在仓库里并不存在, 且 ESM 打包后浏览器没有 require,
+        // 每次崩溃都会再抛一次 ReferenceError。已移除。
     }
 
     reset = () => {

@@ -42,7 +42,7 @@ from typing import Any
 
 from dotenv import load_dotenv
 
-from knowledge_base import kb_store, get_kb_namespace
+from knowledge_base import kb_store, get_kb_namespace, search_strategy_tag
 from deepseek import chat_completion
 
 load_dotenv()
@@ -109,6 +109,10 @@ ABSTAIN_ANSWER = "知识库中不存在相关信息。"
 EXPAND_TIMEOUT = float(os.getenv("RAG_EXPAND_TIMEOUT", "8") or 8)   # 扩展请求超时上限 (秒)
 EXPAND_CACHE_TTL = 3600                                             # 变体缓存有效期 (秒)
 EXPAND_CACHE_MAX = 256                                              # 变体缓存最多条数 (LRU)
+
+# 受控问答的判定/生成请求超时上限。推理模型思考过程长, 网关偶发几十秒无响应,
+# 不设上限前端会一直转圈, 用户体感就是"没有回复"。超时按失败返回, 让用户能重试。
+QA_LLM_TIMEOUT = float(os.getenv("RAG_QA_TIMEOUT", "90") or 90)     # 判定/生成请求超时上限 (秒)
 _EXPAND_CACHE: "OrderedDict[str, tuple[float, list[str]]]" = OrderedDict()
 
 # ─── 答案缓存 (指纹验证 LRU + TTL) ─────────────────────
@@ -246,6 +250,135 @@ SYSTEM_PROMPT = """你是一个严格受控的知识库问答助手。你唯一�
 判定 grounded 的标准: 片段中存在能直接支撑答案的明确内容。
 仅仅"话题相关"不够, 必须是"问题能被片段直接回答"。
 拿不准时一律 grounded=false。"""
+
+
+# ─── 元问题直答: "有哪些文档" / "这个文档讲了什么" ──────────
+# 这类问题问的是"库里有什么", 拿片段去检索必然空手而归, 白白走一遍门控后
+# 回一句"不存在", 用户体感就是"没有回复"。直接在本地回答。
+
+_META_DOC_LIST_RE = re.compile(
+    r"(有哪些|有什么|都有哪些|多少个|列出|显示|查看|包含哪些).{0,8}(文档|资料|文件)"
+    r"|(文档|资料)(清单|列表|目录)"
+)
+
+# "知识库里有什么？" —— 必须整句就问到这儿, 否则 "知识库里有哪些关于安全的文档"
+# 这类正经问题会被误判成查清单
+_META_KB_EMPTY_RE = re.compile(
+    r"知识库(里|中|内)(都)?(有|存|包含|放了?)(什么|哪些|啥|多少)(文档|资料|文件|内容)?$"
+)
+
+# "知识库里有哪些关于安全的文档" 这类是要检索内容, 不是查清单
+_META_DOC_LIST_NEG_RE = re.compile(r"关于|相关|涉及|提到|里面说|里说的|中说的")
+
+_META_DOC_SUMMARY_RE = re.compile(
+    r"(这个|这份|该|这篇|当前|本|这)文档.{0,6}(讲|说|写|关于|内容|什么|概述|简介|总结)"
+    r"|文档(内容|概要|摘要|大意)"
+    r"|(总结|概括|概述).{0,8}文档"
+    r"|《[^》]{2,40}》.{0,8}(讲|说|写|内容|什么|概述|简介|总结|关于)"
+)
+
+
+def _match_doc_by_title(question: str, docs: list[Any]) -> Any | None:
+    """问题里直接点名某个文档标题时返回该文档"""
+    for d in docs:
+        title = (getattr(d, "title", "") or "").strip()
+        if len(title) < 4:
+            continue
+        for cut in (title, title[:8], title[:6]):
+            if cut and cut in question:
+                return d
+    return None
+
+
+def meta_doc_answer(question: str, namespace: str) -> QAResult | None:
+    """知识库元信息直答 (文档清单 / 单文档开头内容)。
+
+    不命中元问题意图或知识库为空时返回 None, 交给正常检索流程。
+    """
+    q = (question or "").strip()
+    if not q:
+        return None
+    docs = kb_store.list_documents(namespace)
+    if not docs:
+        return None
+
+    q_clean = q.rstrip("？?。.！!~ \t")
+    is_list = (
+        len(q_clean) <= 24
+        and not _META_DOC_LIST_NEG_RE.search(q_clean)
+        and bool(_META_DOC_LIST_RE.search(q_clean) or _META_KB_EMPTY_RE.search(q_clean))
+    )
+    if is_list:
+        lines = [f"知识库中共有 {len(docs)} 个文档："]
+        for i, d in enumerate(docs, 1):
+            extra = []
+            if getattr(d, "chunk_count", 0):
+                extra.append(f"{d.chunk_count} 个片段")
+            if getattr(d, "char_count", 0):
+                extra.append(f"{d.char_count} 字")
+            suffix = f"（{'，'.join(extra)}）" if extra else ""
+            lines.append(f"{i}. 《{d.title}》{suffix}")
+        lines.append("可以继续问我其中某份文档的具体内容。")
+        return QAResult(
+            answer="\n".join(lines), grounded=True,
+            reason="知识库文档清单（直接回答）", gate="META", top_score=1.0,
+        )
+
+    if _META_DOC_SUMMARY_RE.search(q_clean):
+        target = _match_doc_by_title(q, docs)
+        if target is None and len(docs) == 1:
+            target = docs[0]
+        if target is None:
+            titles = "、".join(f"《{d.title}》" for d in docs[:5])
+            return QAResult(
+                answer=f"知识库里有 {len(docs)} 个文档：{titles}。请指明想了解哪一份。",
+                grounded=True, reason="文档选择（直接回答）", gate="META", top_score=1.0,
+            )
+        chunks = sorted(
+            kb_store.get_document_chunks(namespace, target.doc_id),
+            key=lambda c: c.chunk_index,
+        )
+        full = "\n".join((c.text or "").strip() for c in chunks)
+        snippet = full[:600] + ("…" if len(full) > 600 else "")
+        if not snippet:
+            snippet = "（该文档暂无可用正文）"
+        answer = (
+            f"《{target.title}》共 {len(chunks)} 个片段、约 {target.char_count or len(full)} 字。"
+            f"开头内容：\n\n{snippet}"
+        )
+        citations = []
+        if chunks:
+            citations.append(Citation(
+                index=1, doc_id=target.doc_id, doc_title=target.title,
+                chunk_index=chunks[0].chunk_index, text=snippet[:300], score=1.0,
+            ))
+        return QAResult(
+            answer=answer, grounded=True, reason="文档开头内容（直接回答）",
+            gate="META", top_score=1.0, citations=citations,
+        )
+
+    return None
+
+
+def build_refusal_hints(namespace: str, question: str, max_docs: int = 5) -> dict[str, Any]:
+    """拒答时给前端的可操作提示: 库里有啥、可以怎么问。"""
+    docs = kb_store.list_documents(namespace)
+    doc_items = [
+        {"title": d.title, "chunks": getattr(d, "chunk_count", 0)}
+        for d in docs[:max_docs]
+    ]
+    suggestions: list[str] = []
+    if docs:
+        suggestions.append("知识库里有哪些文档？")
+        for d in docs[:3]:
+            title = (d.title or "").strip()
+            if title:
+                suggestions.append(f"《{title[:18]}》讲了什么？")
+    return {
+        "emptyKb": len(docs) == 0,
+        "documents": doc_items,
+        "suggestions": suggestions[:4],
+    }
 
 
 def _build_evidence_block(results: list[Any]) -> str:
@@ -457,9 +590,14 @@ async def answer_from_kb(
 
     namespace = get_kb_namespace(session_id)
 
-    # ── 答案缓存: 库指纹验证, 上传/删除/同量替换文档均自动失效 ──
+    # ── 元问题直答: 问"库里有什么/这份文档讲什么"不该走检索门控 ──
+    meta = meta_doc_answer(question, namespace)
+    if meta is not None:
+        return meta
+
+    # ── 答案缓存: 库指纹 + 检索策略指纹双重验证, 上传/删除/改融合参数均自动失效 ──
     fingerprint = kb_store.get_fingerprint(namespace)
-    cache_key = (namespace, question, top_k)
+    cache_key = (namespace, question, top_k, search_strategy_tag())
     cached = _qa_cache_get(cache_key, fingerprint)
     if cached is not None:
         print(f"[kb-qa] 答案缓存命中: {question[:30]!r}")
@@ -557,13 +695,19 @@ async def _answer_from_kb_impl(
             ],
             temperature=0.0,      # 受控问答要确定性, 不要发散
             max_tokens=4096,      # 推理模型会先输出长思考过程, 1024 会把 JSON 截断
+            timeout=QA_LLM_TIMEOUT,
         )
         raw = (resp.choices[0].message.content or "").strip()
     except Exception as e:
         llm_ms = (time.perf_counter() - t_llm) * 1000
+        msg = str(e)
+        if "timeout" in msg.lower() or "timed out" in msg.lower():
+            reason = f"模型响应超时（超过 {int(QA_LLM_TIMEOUT)} 秒），请重试或把问题问得更具体"
+        else:
+            reason = f"模型调用失败: {msg}"
         return _finish(QAResult(
             answer=ABSTAIN_ANSWER, grounded=False,
-            reason=f"模型调用失败: {e}", top_score=top_score, gate="G3",
+            reason=reason, top_score=top_score, gate="G3",
         ))
     finally:
         llm_ms = (time.perf_counter() - t_llm) * 1000

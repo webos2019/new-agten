@@ -504,7 +504,15 @@ async def kb_ask(request: Request):
         if mode == "auto" and not result.grounded:
             return await _web_fallback_or_refuse(question, result)
 
-        return result.to_api()
+        payload = result.to_api()
+        # 拒答时带上"库里有什么/可以怎么问", 避免用户只看到一句"不存在"
+        if not result.grounded:
+            try:
+                from kb_qa import build_refusal_hints
+                payload["hints"] = build_refusal_hints(namespace, question)
+            except Exception as e:
+                print(f"[kb-ask] 生成提示失败(忽略): {e}")
+        return payload
     except Exception as e:
         return JSONResponse({"error": f"问答失败: {e}"}, status_code=500)
 

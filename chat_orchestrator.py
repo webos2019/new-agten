@@ -2,6 +2,7 @@
 
 import json
 import asyncio
+import os
 from typing import Any
 
 from chat_session import ChatSession
@@ -13,6 +14,7 @@ from stream import (
     StreamWriter,
     create_id,
     create_text_chunk,
+    create_reasoning_chunk,
     create_tool_call_chunk,
     create_tool_result_chunk,
     create_recovering_chunk,
@@ -27,8 +29,15 @@ from agent_runtime import (
     VERSION_PLAN_URI_PATTERN,
     VERSION_PLAN_URI_SEARCH_PATTERN,
 )
+from rdm import decide as rdm_decide
 
 MAX_TOOL_CALLS = 5
+
+# RDM 快速路径：系统 1 只在把握很大时接管决策，低置信度一律退回 LLM。
+# AGENT_RDM_ENABLED=0 可整体关掉，行为回到纯 LLM 编排。
+RDM_ENABLED_DEFAULT = "1"
+RDM_CONFIDENCE_GATE = 0.85
+RDM_TOOL_CHOICES = {"calculator", "datetime", "unit_convert", "get_weather", "get_location"}
 MAX_RETRY_ATTEMPTS = 3
 RETRY_DELAY_MS = 2.0  # seconds
 
@@ -177,6 +186,82 @@ async def orchestrate_chat(
                 return
 
 
+async def _try_rdm_fast_path(
+    session: ChatSession,
+    writer: StreamWriter,
+    lifecycle: StreamLifecycle,
+    context: dict[str, Any],
+) -> bool:
+    """RDM 系统 1 快速路径。
+
+    递归决策树以微秒级确定该调哪个工具；把握足够大时直接执行，
+    省掉一遍 LLM 工具选择轮。低置信度、非工具决策、或工具不在技能范围内，
+    一律返回 False 交回原来的 LLM 编排，不牺牲复杂问题的质量。
+    返回 True 表示本轮已经完整输出并 emit done。
+    """
+    enabled = os.getenv("AGENT_RDM_ENABLED", RDM_ENABLED_DEFAULT).lower()
+    if enabled not in ("1", "true", "yes"):
+        return False
+
+    user_text = ""
+    for msg in reversed(session.get_messages()):
+        if msg.get("role") == "user":
+            user_text = (msg.get("content") or "").strip()
+            if not user_text:
+                structured = msg.get("structured") or {}
+                user_text = (structured.get("rawText") or "").strip()
+            break
+    if not user_text:
+        return False
+
+    decision = rdm_decide(user_text)
+    if (decision.escalated
+            or decision.confidence < RDM_CONFIDENCE_GATE
+            or decision.choice not in RDM_TOOL_CHOICES):
+        return False
+
+    skill = skill_registry.get(session.get_skill_id())
+    tool_names = skill.tool_names if skill else []
+    if decision.choice not in tool_names:
+        return False
+    output_policy = skill.output_policy if skill else "concise-utility"
+
+    call_id = create_id()
+    lifecycle.write_chunk(create_reasoning_chunk(
+        f"[RDM 系统 1] {decision.reason} → {decision.choice}"
+        f"（置信 {decision.confidence:.0%}），本次决策不调用大模型"
+    ))
+    lifecycle.write_chunk(create_tool_call_chunk(call_id, decision.choice, decision.args))
+
+    result_str = await _execute_tool_with_retry(
+        call_id, decision.choice, decision.args, context, lifecycle
+    )
+    tool_def = tool_registry.get(decision.choice)
+    is_authoritative = tool_def.result_is_authoritative if tool_def else False
+    lifecycle.write_chunk(create_tool_result_chunk(
+        call_id, decision.choice, result_str,
+        is_valid=True, is_authoritative=is_authoritative,
+    ))
+
+    messages = list(session.get_messages())
+    messages.append({
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [{
+            "id": call_id,
+            "type": "function",
+            "function": {
+                "name": decision.choice,
+                "arguments": json.dumps(decision.args, ensure_ascii=False),
+            },
+        }],
+    })
+    messages.append({"role": "tool", "tool_call_id": call_id, "content": result_str})
+    await _generate_summary_answer(session, messages, lifecycle, output_policy)
+    lifecycle.emit_done_once()
+    return True
+
+
 async def _do_orchestrate(
     session: ChatSession,
     writer: StreamWriter,
@@ -184,6 +269,10 @@ async def _do_orchestrate(
     lifecycle: StreamLifecycle,
 ) -> None:
     """执行编排逻辑"""
+    # RDM 系统 1 先试：高置信度的工具决策不再劳烦大模型
+    if await _try_rdm_fast_path(session, writer, lifecycle, context):
+        return
+
     current_messages = list(session.get_messages())
     skill = skill_registry.get(session.get_skill_id())
     result_policy = skill.result_policy if skill else "auto"

@@ -27,6 +27,7 @@
 - **文件上传**：支持拖拽上传代码文件进行分析
 - **结构化展示**：工具调用过程和结果以结构化卡片形式展示
 - **提示词进化**：用遗传算法在可读的 system prompt 片段组合里搜索更优解，附收敛报告
+- **递归决策模型**：轻量系统 1 分类器分层做决策，信心不足才升级到 LLM，省掉一遍工具选择调用
 - **错误恢复**：流式错误自动重试与回退
 - **Markdown 渲染**：支持代码高亮、GFM 语法、复制按钮
 
@@ -122,6 +123,44 @@ python prompt_ga.py --judge mock --quick
 `history.json`、`best.json` 和可读的 `report.md`。这一版**不会自动改写线上提示词**，
 需要人工审阅后把 `report.md` 里的 prompt 贴回 `tools/__init__.py` 的 `SkillMeta.system_prompt`。
 
+## 递归决策模型 (RDM)
+
+核心主张：**不必为每一个决策都调用庞大的 LLM**。把决策拆成一棵树，每层只回答一个很窄的问题，
+由关键词 + 正则 + 打分组成的轻量分类器（系统 1）负责；只有当前层信心不足时才把问题升级给
+大模型（系统 2）。详见 [docs/rdm.md](docs/rdm.md)。
+
+```
+needs_tool: 需要工具吗?
+├─ tool → modality: 精确计算 / 实时信息 / 单位换算
+│          ├─ exact    → calculator
+│          ├─ realtime → datetime / get_weather / get_location
+│          └─ convert  → unit_convert
+└─ no_tool → response_mode: 越界请求 / 需求模糊 / 社交性提问
+               ├─ unsafe → refuse
+               ├─ vague  → clarify
+               └─ social → direct
+```
+
+```bash
+# 不调模型，看系统 1 的决策路径、置信度和节省估算
+python rdm_demo.py
+
+# 单条测试 / 调阈值 / 输出 JSON
+python rdm_demo.py --text "北京今天天气怎么样" --threshold 0.85 --json
+```
+
+内置 11 道样例中，系统 1 接管 9 道（82%），只有「写诗」「解释量子纠缠」升级到 LLM。
+决策延迟从全量调用 LLM 的 6600ms 降到约 1200ms，决策 token 从 8800 降到 1600。
+这些是规则匹配的理论值，不含工具执行和最终回答生成的开销。
+
+**在对话中生效**：`chat_orchestrator` 在调用 LLM 之前先走 RDM。当系统 1 对工具决策的
+置信度 ≥ 0.85、且该工具在当前技能范围内时，直接执行工具并只让 LLM 总结一次，
+省掉原本的「LLM 选工具」那一轮；否则完全退回原流程。决策路径会以 `[RDM 系统 1]`
+开头的 reasoning chunk 出现在对话流里，用户能看到是谁做的决定。
+
+设 `AGENT_RDM_ENABLED=0` 可整体关闭，行为回到纯 LLM 编排。
+系统 1 只负责「决策」，自然语言回答仍由 LLM 生成。
+
 ## 项目结构
 
 ```
@@ -134,6 +173,8 @@ newtaskpy/
   tool_registry.py    # 工具注册表
   skill_registry.py   # 技能注册表
   prompt_ga.py        # 提示词进化（遗传算法）
+  rdm.py              # 递归决策模型（系统 1 轻量决策树）
+  rdm_demo.py         # RDM 决策路径演示
   validators.py       # 输入验证
   tools/              # 工具实现
     __init__.py       # 自动注册所有工具和技能

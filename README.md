@@ -26,6 +26,7 @@
   - **文件与天气模式**：本地文件读取、实时天气查询、网页浏览
 - **文件上传**：支持拖拽上传代码文件进行分析
 - **结构化展示**：工具调用过程和结果以结构化卡片形式展示
+- **提示词进化**：用遗传算法在可读的 system prompt 片段组合里搜索更优解，附收敛报告
 - **错误恢复**：流式错误自动重试与回退
 - **Markdown 渲染**：支持代码高亮、GFM 语法、复制按钮
 
@@ -86,6 +87,41 @@ npm run build   # 产物输出到 ../static/dist
 
 构建完成后刷新页面即可，后端无需重启。
 
+## 提示词进化
+
+`prompt_ga.py` 用遗传算法搜索更好的 system prompt。不做字符级突变——把提示词拆成
+`role / tool_policy / format / uncertainty / brevity` 五个位点，每个位点预备几种人写的
+候选片段，染色体就是"每个位点选哪个变体"，交叉和变异只在离散候选之间交换，
+所以搜出来的提示词始终是通顺、可审阅的中文。
+
+```bash
+# 真实评估：调模型跑评估集 + 本地规则判分（默认）
+python prompt_ga.py --judge rule --pop 8 --gen 5 --seed 42
+
+# 让模型当评审，对软质量打分（更准，调用量翻倍）
+python prompt_ga.py --judge llm --pop 6 --gen 4
+
+# 不调模型，验证遗传算法引擎本身
+python prompt_ga.py --judge mock --quick
+```
+
+三档适应度：
+
+| 模式 | 生成调用 | 判分方式 | 用途 |
+|---|---|---|---|
+| `mock` | 无 | 带交互项的确定性模拟函数 | 只验证 GA 引擎，分数不代表质量 |
+| `rule` | 有 | 工具命中 / 误调 / 拒答 / 追问 / 格式 | 默认，便宜且可复现 |
+| `llm` | 有 | 规则分 50% + 模型评审 50% | 最贴近主观质量，最贵 |
+
+评估集在 `data/prompt_evolution/eval_cases.json`，不存在时用内置的 8 道题
+（含"简单题不该调工具""需求模糊要追问"等边界题）。可以自己加题来改变优化方向——
+**适应度怎么定，进化就往哪走**。报告里会检测"评估集饱和"（末代最优与最差极差 < 0.02），
+出现该提示时说明题目没有区分度，此时的进化结果参考价值有限。
+
+产物写到 `data/prompt_evolution/runs/<时间戳>-<模式>/`，含 `config.json`、
+`history.json`、`best.json` 和可读的 `report.md`。这一版**不会自动改写线上提示词**，
+需要人工审阅后把 `report.md` 里的 prompt 贴回 `tools/__init__.py` 的 `SkillMeta.system_prompt`。
+
 ## 项目结构
 
 ```
@@ -97,6 +133,7 @@ newtaskpy/
   deepseek.py         # DeepSeek API 客户端
   tool_registry.py    # 工具注册表
   skill_registry.py   # 技能注册表
+  prompt_ga.py        # 提示词进化（遗传算法）
   validators.py       # 输入验证
   tools/              # 工具实现
     __init__.py       # 自动注册所有工具和技能

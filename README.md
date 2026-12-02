@@ -161,6 +161,12 @@ python rdm_demo.py --text "北京今天天气怎么样" --threshold 0.85 --json
 设 `AGENT_RDM_ENABLED=0` 可整体关闭，行为回到纯 LLM 编排。
 系统 1 只负责「决策」，自然语言回答仍由 LLM 生成。
 
+**真实账单实测**：`python rdm_billing.py --repeat 2` 会用真实 DeepSeek API 把同一组
+8 道题分别跑开关两遍，读流里的 usage chunk 生成对比报告（`data/rdm_billing/latest-report.md`）。
+两次实测：LLM 调用 17 → 8（省 52.9%）、总 token 24925 → 14074（省 43.5%）；
+墙钟耗时一次省 5.3%、一次涨 34.0%，波动大于收益，**不要拿耗时当卖点**。
+省钱来自省掉「选工具」那轮的 prompt 和工具定义，最终回答仍由 LLM 生成。
+
 ## 项目结构
 
 ```
@@ -175,6 +181,7 @@ newtaskpy/
   prompt_ga.py        # 提示词进化（遗传算法）
   rdm.py              # 递归决策模型（系统 1 轻量决策树）
   rdm_demo.py         # RDM 决策路径演示
+  rdm_billing.py      # RDM 真实账单对比（开关两轮，读 API usage）
   validators.py       # 输入验证
   tools/              # 工具实现
     __init__.py       # 自动注册所有工具和技能

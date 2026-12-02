@@ -569,10 +569,12 @@ def render_report(r: dict[str, Any]) -> str:
     gap = n["train"] - n["holdout"]
     fp_delta = n["falsePositives"] - b["falsePositives"]
     sat = r.get("saturation") or {}
-    # 顺序有讲究：退化必须先判。否则「holdout 掉了」也会满足「没涨」，被误报成「持平」。
-    if n["holdout"] < b["holdout"]:
-        verdict = "**holdout 退化，这次进化不可用**——GA 在背 train，不是学规律。"
-    elif sat.get("saturated"):
+    # 顺序有讲究：饱和先判。
+    # 饱和的成立条件是「train 与 holdout 都精确等于基线」（见 run() 里的饱和检测），
+    # 这比「没涨」严格得多——退化场景下 holdout 已经变了，根本进不了这一支。
+    # 反过来若把「没提升」放前面，饱和就会被那句泛化的「没提升」吞掉，
+    # 失去「这次的权重差异是平局噪声、不要采用」这条最重要的警告。
+    if sat.get("saturated"):
         fit_note = (
             f"适应度倒是涨了 {sat['deltaFit']:+.4f}，但那全部来自平滑分（置信度余量），"
             if sat["deltaFit"] > 1e-6
@@ -588,6 +590,8 @@ def render_report(r: dict[str, Any]) -> str:
             "要继续优化只有两条路：加更难的评估题（抬高上限），"
             "或者放开「加正则」这类加法变异（扩大搜索空间）。"
         )
+    elif n["holdout"] < b["holdout"]:
+        verdict = "**holdout 退化，这次进化不可用**——GA 在背 train，不是学规律。"
     elif n["train"] <= b["train"] and n["holdout"] <= b["holdout"]:
         verdict = "**没有提升**。说明当前规则在这份评估集上已接近上限，或者搜索空间（只减不加）不够表达真正的改进。"
     elif gap > 0.15:

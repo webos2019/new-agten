@@ -58,13 +58,14 @@ function escapeHtml(text: string): string {
 // ─── Text with inline viz blocks ─────────────────────
 // 把回复里的 ```viz ... ``` 代码块渲染成手绘白板图，其余仍是 Markdown。
 // 流式输出时未闭合的代码块不会被识别，显示完整后自动成图。
-function renderTextWithViz(content: string, streaming: boolean): React.ReactNode {
+// autoPlay：最新一条回复的白板自动开始画，历史消息保持静止。
+function renderTextWithViz(content: string, streaming: boolean, autoPlay = false): React.ReactNode {
     const { segments } = splitViz(content || '')
     if (segments.length === 0) return null
     const nodes: React.ReactNode[] = []
     segments.forEach((seg, i) => {
         if (seg.kind === 'viz') {
-            nodes.push(<VizBoard key={'viz-' + i} script={seg.script} />)
+            nodes.push(<VizBoard key={'viz-' + i} script={seg.script} autoPlay={autoPlay} />)
         } else if (seg.text.trim()) {
             nodes.push(
                 <div key={'txt-' + i} className="text-block" dangerouslySetInnerHTML={{ __html: renderMarkdown(seg.text) }} />
@@ -112,7 +113,7 @@ function DrawcastPreviewCard(props: {
 }
 
 // ─── Structured block render ─────────────────────────
-function renderBlock(block: ChatBlock, key: number, streaming = false, onSendText?: (t: string) => void): React.ReactNode {
+function renderBlock(block: ChatBlock, key: number, streaming = false, onSendText?: (t: string) => void, autoPlayViz = false): React.ReactNode {
     switch (block.type) {
         case 'reasoning':
             return (
@@ -269,14 +270,14 @@ function renderBlock(block: ChatBlock, key: number, streaming = false, onSendTex
             )
         }
         case 'text':
-            return <div key={key}>{renderTextWithViz(block.content || '', streaming)}</div>
+            return <div key={key}>{renderTextWithViz(block.content || '', streaming, autoPlayViz)}</div>
         default:
             return null
     }
 }
 
 // ─── Message render ───────────────────────────────────
-function renderMessage(msg: ChatMessage, isStreaming: boolean, sText: string | undefined, sBlocks: ChatBlock[] | undefined, onSendText?: (t: string) => void): React.ReactNode {
+function renderMessage(msg: ChatMessage, index: number, isStreaming: boolean, sText: string | undefined, sBlocks: ChatBlock[] | undefined, onSendText?: (t: string) => void, autoPlayViz = false): React.ReactNode {
     const isUser = msg.role === 'user'
     if (msg.role === 'system') return null
 
@@ -306,9 +307,9 @@ function renderMessage(msg: ChatMessage, isStreaming: boolean, sText: string | u
     } else {
         let inner: React.ReactNode
         if (allBlocks.length > 0) {
-            inner = allBlocks.map((b, i) => renderBlock(b, i, isStreaming, onSendText))
+            inner = allBlocks.map((b, i) => renderBlock(b, i, isStreaming, onSendText, autoPlayViz))
         } else {
-            inner = renderTextWithViz(textContent || '', isStreaming)
+            inner = renderTextWithViz(textContent || '', isStreaming, autoPlayViz)
         }
         if (isStreaming) {
             inner = <>{inner}<span className="streaming-cursor" /></>
@@ -317,7 +318,7 @@ function renderMessage(msg: ChatMessage, isStreaming: boolean, sText: string | u
     }
 
     return (
-        <div key={Math.random()} className={`msg-row flex mb-6 ${isUser ? 'user justify-end' : 'assistant justify-start'}`}>
+        <div key={index} className={`msg-row flex mb-6 ${isUser ? 'user justify-end' : 'assistant justify-start'}`}>
             <div className="msg-wrapper flex w-full max-w-[90%] gap-3">
                 <div className={`avatar ${avatarClass}`}>{avatarText}</div>
                 <div className="msg-content min-w-0 flex-1">{content}</div>
@@ -405,9 +406,11 @@ const ChatBody: React.FC<Props> = ({ messages, isStreaming, streamingText, strea
                     {messages.map((msg, i) => {
                         const isLastAssistant = i === lastAssistantIndex && msg.role === 'assistant'
                         const showStreaming = isStreaming && isLastAssistant
-                        return renderMessage(msg, showStreaming, showStreaming ? streamingText : undefined, showStreaming ? streamingBlocks : undefined, onSendText)
+                        // 只有最新一条回复的白板自动播放，历史消息保持静态
+                        const autoPlayViz = i === messages.length - 1 && msg.role === 'assistant'
+                        return renderMessage(msg, i, showStreaming, showStreaming ? streamingText : undefined, showStreaming ? streamingBlocks : undefined, onSendText, autoPlayViz)
                     })}
-                    {isStreaming && lastAssistantIndex < 0 && renderMessage({ role: 'assistant', content: '' }, true, streamingText, streamingBlocks, onSendText)}
+                    {isStreaming && lastAssistantIndex < 0 && renderMessage({ role: 'assistant', content: '' }, messages.length, true, streamingText, streamingBlocks, onSendText, true)}
                     {error && (
                         <div className="error-container">
                             <div className="error-content flex items-start gap-3">

@@ -73,13 +73,24 @@ const VizBoard: React.FC<Props> = ({ script, autoPlay = false }) => {
   }, [playing, total])
 
   // autoPlay：首次拿到可用脚本就直接开画（只触发一次，避免重渲染把动画打回第一步）
+  // fingerprint：脚本内容变了（切换会话 / 重新生成）要重置，否则同一 key 位置会沿用旧进度
   const autoStarted = useRef(false)
+  const fingerprint = useMemo(() => JSON.stringify(script), [script])
+  const lastFp = useRef(fingerprint)
+
   useEffect(() => {
-    if (!autoPlay || autoStarted.current || !total) return
+    const changed = lastFp.current !== fingerprint
+    if (changed) {
+      lastFp.current = fingerprint
+      autoStarted.current = false
+      setStep(0)
+      if (!autoPlay || !total) setPlaying(false)
+    }
+    if (!autoPlay || !total || autoStarted.current) return
     autoStarted.current = true
     setStep(0)
     setPlaying(true)
-  }, [autoPlay, total])
+  }, [autoPlay, total, fingerprint])
 
   const visible = useMemo(
     () => (validation.ok ? buildVisible(script, step) : null),

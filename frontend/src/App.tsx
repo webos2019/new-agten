@@ -49,6 +49,7 @@ export default function App() {
         ;(window as any).__clearMessages = chat.clearToDraft
     }, [chat.clearToDraft])
 
+
     // ─── 新建空白草稿 ─────────────────────────────────
     const handleNewChat = useCallback(() => {
         if (chat.isStreaming) return

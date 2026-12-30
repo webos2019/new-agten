@@ -29,7 +29,24 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 BASE = "http://127.0.0.1:8000"
-PY = str(Path.home() / ".workbuddy/binaries/python/envs/default/Scripts/python.exe")
+_DEFAULT_PY = Path.home() / ".workbuddy/binaries/python/envs/default/Scripts/python.exe"
+
+
+def _pick_python() -> str:
+    """挑一个真正装了 fastapi 的解释器，找不到就退回当前解释器。"""
+    for cand in (sys.executable, str(_DEFAULT_PY)):
+        if not cand or not os.path.isfile(cand):
+            continue
+        try:
+            r = subprocess.run([cand, "-c", "import fastapi"], capture_output=True, timeout=20)
+            if r.returncode == 0:
+                return cand
+        except Exception:
+            continue
+    return sys.executable
+
+
+PY = _pick_python()
 
 TYPE_LABEL = {
     "start": "🟢 START",

@@ -1,3 +1,75 @@
+/* Agent Harness workbench */
+.harness-view-container { background: var(--bg-base); }
+.harness-page { max-width: 1440px; margin: 0 auto; padding: 28px clamp(16px, 3vw, 42px) 48px; font-family: Inter, "Microsoft YaHei", sans-serif; }
+.harness-heading { display: flex; align-items: center; justify-content: space-between; gap: 20px; margin-bottom: 24px; }
+.harness-eyebrow { color: var(--cyan); font: 600 10px/1.4 "SF Mono", monospace; letter-spacing: .16em; }
+.harness-heading h2 { margin: 5px 0 4px; font-size: 24px; letter-spacing: -.04em; }
+.harness-heading p, .harness-card-title p { margin: 0; color: var(--text-secondary); font-size: 12px; }
+.harness-primary, .harness-quiet { border: 1px solid var(--cyan-border-bright); border-radius: 7px; background: var(--cyan); color: white; padding: 9px 14px; font: inherit; font-size: 12px; cursor: pointer; }
+.harness-primary:disabled { opacity: .5; cursor: default; }
+.harness-quiet { color: var(--cyan); background: transparent; padding: 6px 10px; }
+.harness-stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; margin-bottom: 14px; }
+.harness-stats article, .harness-card { border: 1px solid var(--cyan-border); border-radius: 9px; background: var(--bg-surface); }
+.harness-stats article { padding: 14px 16px; display: grid; gap: 9px; }
+.harness-stats span { color: var(--text-secondary); font-size: 11px; }
+.harness-stats strong { font: 500 21px/1.2 "SF Mono", monospace; color: var(--text-primary); }
+.harness-columns { display: grid; grid-template-columns: minmax(0, .9fr) minmax(0, 1.1fr); gap: 14px; margin-bottom: 14px; }
+.harness-card { padding: 17px; min-width: 0; }
+.harness-card-title { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 15px; }
+.harness-card-title h3 { font-size: 14px; margin: 0 0 4px; font-weight: 600; }
+.harness-card label { display: grid; gap: 6px; color: var(--text-secondary); font-size: 11px; margin: 11px 0; }
+.harness-card input, .harness-card select, .harness-card textarea { width: 100%; border: 1px solid var(--cyan-border); border-radius: 6px; background: var(--bg-base); color: var(--text-primary); padding: 9px 10px; font: 12px/1.6 inherit; outline: none; }
+.harness-card input:focus, .harness-card select:focus, .harness-card textarea:focus { border-color: var(--cyan); }
+.harness-card textarea { resize: vertical; min-height: 105px; }
+.harness-form-footer { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-top: 12px; }
+.harness-form-footer span { color: var(--text-secondary); font-size: 11px; line-height: 1.5; }
+.harness-runs, .harness-events { display: grid; gap: 9px; max-height: 460px; overflow: auto; }
+.harness-runs article, .harness-events article { border: 1px solid var(--cyan-border); border-radius: 7px; padding: 11px; background: var(--bg-base); }
+.harness-run-meta, .harness-event-line { display: flex; align-items: center; gap: 9px; flex-wrap: wrap; font-size: 11px; }
+.harness-run-meta span, .harness-event-line time { color: var(--text-secondary); font-size: 10px; }
+.harness-runs article p, .harness-events article p { margin: 8px 0; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 11px; line-height: 1.65; }
+.harness-runs article small { color: var(--text-secondary); font-size: 10px; }
+.harness-event-status { margin-left: auto; color: var(--text-secondary); }
+.harness-priority { border-radius: 4px; padding: 2px 6px; font-size: 10px; background: rgba(75,96,124,.1); color: var(--cyan); }
+.harness-priority.p3 { background: rgba(232,112,79,.12); color: var(--red-err); }
+.harness-priority.p1 { background: rgba(93,184,122,.12); color: var(--green-ok); }
+.harness-events article details { border-top: 1px solid var(--cyan-border); padding-top: 7px; color: var(--text-secondary); font-size: 10px; }
+.harness-events article details div { margin-top: 7px; color: var(--text-primary); white-space: pre-wrap; line-height: 1.6; }
+.harness-empty { padding: 25px 12px; text-align: center; color: var(--text-secondary); font-size: 11px; }
+.harness-tabs { display: flex; flex-wrap: wrap; gap: 4px; background: var(--bg-surface); border: 1px solid var(--cyan-border); padding: 4px; border-radius: 8px; margin-bottom: 14px; }
+.harness-tab { border: 0; background: transparent; border-radius: 6px; padding: 8px 13px; color: var(--text-secondary); font: inherit; font-size: 11px; cursor: pointer; }
+.harness-tab.active { background: var(--bg-base); color: var(--text-primary); box-shadow: 0 1px 3px rgba(37,47,61,.12); }
+.harness-notice { border: 1px solid var(--cyan-border); border-radius: 8px; background: var(--bg-surface); padding: 11px 14px; margin-bottom: 13px; font-size: 11px; line-height: 1.6; color: var(--text-secondary); display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.harness-notice b { color: var(--text-primary); }
+.harness-notice-card { margin-bottom: 13px; }
+.harness-notice-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 0; border-top: 1px solid var(--cyan-border); font-size: 11px; }
+.harness-notice-row:first-child { border-top: 0; }
+.harness-list { display: grid; gap: 9px; max-height: 520px; overflow: auto; }
+.harness-item { border: 1px solid var(--cyan-border); border-radius: 7px; padding: 11px; background: var(--bg-base); font-size: 11px; }
+.harness-item-meta { display: flex; align-items: center; gap: 9px; flex-wrap: wrap; }
+.harness-item-meta b { font-size: 12px; }
+.harness-muted { color: var(--text-secondary); font-size: 10px; margin-left: auto; }
+.harness-item p { margin: 8px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 11px; line-height: 1.65; }
+.harness-item small { color: var(--text-secondary); font-size: 10px; display: block; margin-top: 6px; }
+.harness-item details { border-top: 1px solid var(--cyan-border); padding-top: 7px; margin-top: 8px; color: var(--text-secondary); font-size: 10px; }
+.harness-item details div { margin-top: 7px; color: var(--text-primary); white-space: pre-wrap; line-height: 1.6; }
+.harness-badge { border-radius: 4px; padding: 2px 6px; font-size: 10px; background: rgba(75,96,124,.1); color: var(--cyan); }
+.harness-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 9px; }
+.harness-inline-input { flex: 1; min-width: 180px; border: 1px solid var(--cyan-border); border-radius: 5px; background: var(--bg-surface); color: var(--text-primary); padding: 7px 8px; font: 11px inherit; }
+.harness-divider { border: 0; border-top: 1px solid var(--cyan-border); margin: 16px 0; }
+.harness-grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.harness-toolbar { display: flex; gap: 8px; margin-bottom: 11px; }
+.harness-toolbar input, .harness-toolbar select { flex: 1; border: 1px solid var(--cyan-border); border-radius: 6px; background: var(--bg-base); color: var(--text-primary); padding: 7px 9px; font: 11px inherit; }
+.harness-checkbox { display: flex !important; align-items: center; gap: 8px; }
+.harness-checkbox input { width: auto !important; }
+.harness-progress { height: 6px; background: var(--cyan-border); border-radius: 4px; margin: 9px 0; overflow: hidden; }
+.harness-progress i { display: block; height: 100%; background: var(--cyan); border-radius: 4px; }
+.harness-error { color: var(--red-err); }
+.harness-rule-preview { border: 1px solid var(--cyan-border); border-radius: 7px; padding: 11px; margin-top: 11px; background: var(--bg-base); }
+.harness-rule-preview small { display: block; color: var(--text-secondary); font-size: 10px; margin-top: 6px; }
+@media (max-width: 850px) { .harness-columns { grid-template-columns: 1fr; } .harness-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 520px) { .harness-heading { align-items: flex-start; flex-direction: column; } .harness-page { padding: 20px 12px 32px; } .harness-form-footer { align-items: flex-start; flex-direction: column; } }
+
 /* ═══════════════════════════════════════════════════════
    Code Assistant - 浅色清爽主题 (pi.dev 素净风格)
    布局全部使用 Tailwind，此文件仅保留视觉样式
@@ -2575,6 +2647,24 @@ html.dark .avatar.ai {
 /* 主题切换按钮 */
 .theme-btn { white-space: nowrap; }
 .theme-btn svg { display: block; }
+
+/* 模型切换下拉 */
+.model-switch { position: relative; }
+.model-switch-menu {
+    position: absolute; right: 0; top: calc(100% + 0.25rem);
+    min-width: 13rem; z-index: 30;
+    border: 1px solid var(--cyan-border); border-radius: 0.5rem;
+    background: var(--bg-surface); padding: 0.25rem;
+    box-shadow: 0 8px 32px -4px rgba(0,0,0,0.25);
+}
+.model-switch-item {
+    display: flex; align-items: center; justify-content: space-between; gap: 0.5rem;
+    width: 100%; border-radius: 0.375rem; padding: 0.5rem 0.625rem;
+    font-size: 0.75rem; color: var(--text-primary); text-align: left;
+}
+.model-switch-item:hover { background: rgba(75,96,124,0.06); }
+.model-switch-item.active { color: var(--cyan); }
+.model-switch-item.active::after { content: '✓'; font-weight: 600; }
 
 
 /* ═══════════════════════════════════════════════════════

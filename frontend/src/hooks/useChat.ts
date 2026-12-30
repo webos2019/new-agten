@@ -5,6 +5,30 @@ import { estimateConversation, estimateTokens, DEFAULT_CONTEXT_WINDOW } from '..
 
 const MAX_CONTEXT_ROUNDS = 8
 
+function appendCollectedBlock(blocks: ChatBlock[], chunk: any) {
+    if (chunk.type === 'text' || chunk.type === 'reasoning') {
+        const last = blocks[blocks.length - 1]
+        if (last && last.type === chunk.type) {
+            last.content = (last.content || '') + (chunk.content || '')
+        } else {
+            blocks.push({ type: chunk.type, content: chunk.content || '' })
+        }
+        return
+    }
+    blocks.push({
+        type: chunk.type, content: chunk.content || '',
+        toolCallId: chunk.toolCallId, toolName: chunk.toolName,
+        toolArgs: chunk.toolArgs, toolResult: chunk.toolResult,
+        isValid: chunk.isValid, resourceName: chunk.resourceName,
+        resourceUri: chunk.resourceUri, serverId: chunk.serverId,
+        isTruncated: chunk.isTruncated, previewChars: chunk.previewChars,
+        actionType: chunk.actionType, title: chunk.title,
+        stepIndex: chunk.stepIndex, status: chunk.status,
+        summary: chunk.summary, durationMs: chunk.durationMs,
+        runId: chunk.runId,
+    })
+}
+
 export function useChat() {
     const [messages, setMessages] = useState<ChatMessage[]>([])
     const [status, setStatus] = useState<ChatStatus>('idle')
@@ -260,18 +284,7 @@ export function useChat() {
                             applyUsageChunk(chunk)
                             gotRealUsage = true
                         }
-                        collectedBlocks.push({
-                            type: chunk.type, content: chunk.content || '',
-                            toolCallId: chunk.toolCallId, toolName: chunk.toolName,
-                            toolArgs: chunk.toolArgs, toolResult: chunk.toolResult,
-                            isValid: chunk.isValid, resourceName: chunk.resourceName,
-                            resourceUri: chunk.resourceUri, serverId: chunk.serverId,
-                            isTruncated: chunk.isTruncated, previewChars: chunk.previewChars,
-                            actionType: chunk.actionType, title: chunk.title,
-                            stepIndex: chunk.stepIndex, status: chunk.status,
-                            summary: chunk.summary, durationMs: chunk.durationMs,
-                            runId: chunk.runId,
-                        })
+                        appendCollectedBlock(collectedBlocks, chunk)
                         if (chunk.type === 'done') isDone = true
                     } catch { /* skip */ }
                     if (isDone) break
@@ -345,18 +358,7 @@ export function useChat() {
                             applyUsageChunk(chunk)
                             gotRealUsage = true
                         }
-                        collectedBlocks.push({
-                            type: chunk.type, content: chunk.content || '',
-                            toolCallId: chunk.toolCallId, toolName: chunk.toolName,
-                            toolArgs: chunk.toolArgs, toolResult: chunk.toolResult,
-                            isValid: chunk.isValid, resourceName: chunk.resourceName,
-                            resourceUri: chunk.resourceUri, serverId: chunk.serverId,
-                            isTruncated: chunk.isTruncated, previewChars: chunk.previewChars,
-                            actionType: chunk.actionType, title: chunk.title,
-                            stepIndex: chunk.stepIndex, status: chunk.status,
-                            summary: chunk.summary, durationMs: chunk.durationMs,
-                            runId: chunk.runId,
-                        })
+                        appendCollectedBlock(collectedBlocks, chunk)
                         if (chunk.type === 'done') isDone = true
                     } catch { /* skip */ }
                     if (isDone) break

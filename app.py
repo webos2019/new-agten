@@ -5,6 +5,7 @@ Code Assistant - Python 版本
 
 import os
 import json
+import asyncio
 from typing import Any
 
 from fastapi import FastAPI, Request, UploadFile, File
@@ -23,11 +24,58 @@ from validators import validate_message_text, validate_file
 from thread_state import thread_store, session_store
 from routers import kb as kb_router
 from routers import tts as tts_router
+from routers import harness as harness_router
+from routers import ga_feedback as ga_feedback_router
+from routers import tasks as tasks_router
+from routers import rdm_feedback as rdm_feedback_router
+from harness import start_worker, stop_worker, events_stream
+from contextlib import asynccontextmanager
 
-app = FastAPI(title="Code Assistant", version="0.1.0")
+def _warmup_rdm_semantic() -> None:
+    """后台预热 RDM 端侧语义模型（首次加载要导入 sklearn / 训练，约数秒），避免首条消息卡顿。"""
+    try:
+        import rdm
+
+        rdm.decide("你好")
+    except Exception:
+        pass
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    asyncio.get_running_loop().run_in_executor(None, _warmup_rdm_semantic)
+    await start_worker()
+    # 后台长任务：初始化持久化队列，并在没有存活 Worker 时拉起独立 Worker 进程（不随 API 退出）
+    try:
+        import task_queue
+        from worker import ensure_worker_process
+
+        task_queue.init_db()
+        await asyncio.to_thread(task_queue.migrate_legacy_harness_tasks)
+        if os.getenv("TASK_WORKER_AUTOSTART", "1") != "0":
+            await asyncio.to_thread(ensure_worker_process)
+    except Exception:
+        pass
+    try:
+        yield
+    finally:
+        await stop_worker()
+
+
+app = FastAPI(title="Code Assistant", version="0.1.0", lifespan=lifespan)
 
 app.include_router(kb_router.router)
 app.include_router(tts_router.router)
+app.include_router(harness_router.router)
+app.include_router(ga_feedback_router.router)
+app.include_router(tasks_router.router)
+app.include_router(rdm_feedback_router.router)
+
+
+@app.get("/api/events/stream")
+async def events_stream_endpoint(request: Request, after: str | None = None):
+    return await events_stream(request, after)
+
 
 # 静态文件 - React 构建产物优先，旧版静态文件作为回退
 dist_dir = os.path.join(os.path.dirname(__file__), "static", "dist")
@@ -58,6 +106,15 @@ def get_client_ip(request: Request) -> str:
     if ip:
         return ip
     return "127.0.0.1"
+
+
+@app.get("/harness")
+async def harness_page():
+    """Agent Harness 事件调度工作台"""
+    harness_path = os.path.join(static_dir, "harness.html")
+    if os.path.isfile(harness_path):
+        return FileResponse(harness_path, headers={"Cache-Control": "no-cache, no-store, must-revalidate"})
+    return JSONResponse({"error": "harness.html not found"}, status_code=404)
 
 
 @app.get("/")
@@ -358,7 +415,46 @@ async def delete_conversation(conversation_id: str, session_id: str = ""):
 @app.get("/api/health")
 async def health():
     """健康检查"""
-    return {"status": "ok", "model": os.getenv("DEEPSEEK_MODEL", "deepseek-chat")}
+    from deepseek import MODEL
+    import prompt_store
+    return {"status": "ok", "model": MODEL, "promptVersion": prompt_store.get_active_version()}
+
+
+@app.get("/api/model")
+async def get_model_config():
+    """查询当前模型配置"""
+    from deepseek import _MODEL_PRESETS, API_BASE, MODEL, DISABLE_THINKING
+    active = next(
+        (pid for pid, cfg in _MODEL_PRESETS.items()
+         if cfg["api_base"] == API_BASE and cfg["model"] == MODEL),
+        "",
+    )
+    return {
+        "active": active,
+        "model": MODEL,
+        "baseUrl": API_BASE,
+        "disableThinking": DISABLE_THINKING,
+        "providers": [
+            {"id": pid, "label": cfg["label"], "model": cfg["model"]}
+            for pid, cfg in _MODEL_PRESETS.items()
+        ],
+    }
+
+
+@app.post("/api/model")
+async def switch_model(request: Request):
+    """运行时切换模型 (无需重启应用)"""
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"error": "请求解析失败"}, status_code=400)
+    provider = body.get("provider")
+    try:
+        from deepseek import set_model_config
+        info = set_model_config(provider)
+        return {"ok": True, **info}
+    except ValueError as e:
+        return JSONResponse({"error": str(e)}, status_code=400)
 
 
 if __name__ == "__main__":

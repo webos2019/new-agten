@@ -323,7 +323,10 @@ async def embed_documents(texts: list[str]) -> list[list[float]]:
         }
         if EMBEDDING_SUPPORTS_DIMENSIONS:
             kwargs["dimensions"] = EMBEDDING_DIMENSIONS
-        response = await client.embeddings.create(**kwargs)
+        from deepseek import _ModelGate
+
+        async with _ModelGate():
+            response = await client.embeddings.create(**kwargs)
         sorted_data = sorted(response.data, key=lambda x: x.index)
         for item in sorted_data:
             vec = _validate_embedding(item.embedding, EMBEDDING_DIMENSIONS)
@@ -357,7 +360,10 @@ async def embed_query(text: str) -> list[float]:
     }
     if EMBEDDING_SUPPORTS_DIMENSIONS:
         kwargs["dimensions"] = EMBEDDING_DIMENSIONS
-    response = await client.embeddings.create(**kwargs)
+    from deepseek import _ModelGate
+
+    async with _ModelGate():
+        response = await client.embeddings.create(**kwargs)
     return _validate_embedding(response.data[0].embedding, EMBEDDING_DIMENSIONS)
 
 

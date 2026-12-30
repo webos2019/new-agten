@@ -351,8 +351,53 @@ async def _synthesize_narration(
 # ─── 工具主入口 ───────────────────────────────────────
 
 
-async def _prepare(topic: str, language: str, style: str = "") -> dict[str, Any]:
-    """阶段一: 生成脚本 → 写盘 → snapshot 布局预览 (不烧 TTS/渲染)"""
+def _report_to(progress: Any):
+    def _report(percent: int, message: str) -> None:
+        if progress is not None:
+            progress(percent, message)
+
+    return _report
+
+
+def _save_ckpt(save_checkpoint: Any, patch: dict[str, Any], message: str = "") -> None:
+    if save_checkpoint is not None:
+        save_checkpoint(patch, message)
+
+
+def _load_cached_tts(result_path: str, work_dir: str) -> dict[str, Any] | None:
+    """检查点续跑：result.json 与全部音频文件都在时复用，避免重复调用 edge-tts。"""
+    if not os.path.isfile(result_path):
+        return None
+    try:
+        with open(result_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        return None
+    sentences = data.get("sentences") if isinstance(data, dict) else None
+    if not isinstance(sentences, list) or not sentences:
+        return None
+    for item in sentences:
+        audio = item.get("audio") if isinstance(item, dict) else None
+        if not audio or not os.path.isfile(os.path.join(work_dir, str(audio))):
+            return None
+    return data
+
+
+async def _prepare(
+    topic: str,
+    language: str,
+    style: str = "",
+    *,
+    run_id: str | None = None,
+    checkpoint: dict[str, Any] | None = None,
+    progress: Any = None,
+    save_checkpoint: Any = None,
+) -> dict[str, Any]:
+    """阶段一: 生成脚本 → 写盘 → snapshot 布局预览 (不烧 TTS/渲染)
+
+    检查点：脚本生成后记录 scriptPath，重试时若脚本文件仍有效则跳过 LLM 调用（省 Token）；
+    布局预览后记录 preview。
+    """
     node_err = _check_node()
     if node_err:
         return {"error": node_err}
@@ -360,22 +405,58 @@ async def _prepare(topic: str, language: str, style: str = "") -> dict[str, Any]
     if browser_err:
         return {"error": browser_err}
 
-    script = await _generate_script(topic, language, style)
-    if isinstance(script, dict) and script.get("error"):
-        return script
-
-    run_id = uuid.uuid4().hex[:8]
+    checkpoint = checkpoint or {}
+    _report = _report_to(progress)
+    run_id = str(run_id or checkpoint.get("runId") or uuid.uuid4().hex[:8])
     work_dir = os.path.join(OUTPUTS_DIR, run_id)
     os.makedirs(work_dir, exist_ok=True)
     script_path = os.path.join(work_dir, "lesson.drawcast.json")
-    with open(script_path, "w", encoding="utf-8") as f:
-        json.dump(script, f, ensure_ascii=False, indent=2)
+    _report(10, "生成讲解脚本")
 
-    preview = await _snapshot_sheet(
-        script_path, work_dir, {"topic": topic, "language": language, "style": style}
+    # 断点续跑：已有合法脚本则不再调用 LLM
+    script: dict[str, Any] | None = None
+    cached_script = str(checkpoint.get("scriptPath") or "")
+    if checkpoint.get("runId") == run_id and cached_script and os.path.isfile(cached_script):
+        try:
+            with open(cached_script, "r", encoding="utf-8") as f:
+                cached = json.load(f)
+            if isinstance(cached, dict) and cached.get("drawcast") == 1 and cached.get("steps"):
+                script = cached
+                script_path = cached_script
+        except Exception:
+            script = None
+    if script is None:
+        script = await _generate_script(topic, language, style)
+        if isinstance(script, dict) and script.get("error"):
+            return script
+        with open(script_path, "w", encoding="utf-8") as f:
+            json.dump(script, f, ensure_ascii=False, indent=2)
+    # 记录生成参数：渲染阶段（可能在独立 Worker 中）需要它来构造修复上下文
+    with open(os.path.join(work_dir, "lesson.meta.json"), "w", encoding="utf-8") as f:
+        json.dump({"topic": topic, "language": language, "style": style}, f, ensure_ascii=False, indent=2)
+    _save_ckpt(
+        save_checkpoint,
+        {"step": "script", "runId": run_id, "scriptPath": script_path, "topic": topic, "language": language, "style": style},
+        "脚本已生成",
     )
-    if preview.get("error"):
-        return preview
+    _report(50, "脚本已生成")
+
+    _report(65, "生成布局预览")
+    sheet_file = os.path.join(work_dir, "sheet.png")
+    if checkpoint.get("step") == "preview" and checkpoint.get("runId") == run_id and checkpoint.get("preview") and os.path.isfile(sheet_file):
+        preview = {"preview": str(checkpoint["preview"]), "warnings": str(checkpoint.get("warnings", ""))}
+    else:
+        preview = await _snapshot_sheet(
+            script_path, work_dir, {"topic": topic, "language": language, "style": style}
+        )
+        if preview.get("error"):
+            return preview
+        _save_ckpt(
+            save_checkpoint,
+            {"step": "preview", "runId": run_id, "preview": preview["preview"], "warnings": preview.get("warnings", "")},
+            "布局预览已生成",
+        )
+    _report(90, "整理预览结果")
 
     return {
         "stage": "preview",
@@ -389,33 +470,60 @@ async def _prepare(topic: str, language: str, style: str = "") -> dict[str, Any]
     }
 
 
-async def _render(run_id: str, work_dir: str, script_path: str, voice: str, repair_ctx: dict[str, Any] | None = None) -> dict[str, Any]:
-    """阶段二: narration export → TTS 合成 → render MP4 (渲染失败按校验错误自动修复一次)"""
+async def _render(
+    run_id: str,
+    work_dir: str,
+    script_path: str,
+    voice: str,
+    repair_ctx: dict[str, Any] | None = None,
+    progress: Any = None,
+    checkpoint: dict[str, Any] | None = None,
+    save_checkpoint: Any = None,
+) -> dict[str, Any]:
+    """阶段二: narration export → TTS 合成 → render MP4 (渲染失败按校验错误自动修复一次)
+
+    progress: 可选回调 ``(percent, message)``，由独立 Worker 传入用于上报进度与检查取消。
+    checkpoint / save_checkpoint: 断点续跑——每完成一步把中间产物路径写入 checkpoint_data，
+    任务中断重试后跳过已完成的步骤（旁白导出 / TTS 合成 / 画面渲染），避免重复消耗。
+    """
     start = time.time()
+    checkpoint = checkpoint or {}
+    _report = _report_to(progress)
 
     # 1. narration export
+    _report(10, "导出旁白脚本")
     request_path = os.path.join(work_dir, "request.json")
-    code, out, err = await _run_npx_async(
-        ["narration", "export", script_path, "-o", request_path], work_dir, timeout=120
-    )
-    if code != 0:
-        return {
-            "error": f"narration export 失败: {(err or out).strip()[:300]}",
-            "script": script_path,
-        }
+    cached_request = str(checkpoint.get("requestPath") or "")
+    if checkpoint.get("narration_done") and cached_request and os.path.isfile(cached_request):
+        request_path = cached_request
+    else:
+        code, out, err = await _run_npx_async(
+            ["narration", "export", script_path, "-o", request_path], work_dir, timeout=120
+        )
+        if code != 0:
+            return {
+                "error": f"narration export 失败: {(err or out).strip()[:300]}",
+                "script": script_path,
+            }
+        _save_ckpt(save_checkpoint, {"step": "narration", "requestPath": request_path, "narration_done": True}, "旁白脚本已导出")
 
     with open(request_path, "r", encoding="utf-8") as f:
         request = json.load(f)
 
-    # 2. TTS 合成
-    result = await _synthesize_narration(request, work_dir, voice)
-    if result.get("error"):
-        return result
+    # 2. TTS 合成（检查点：result.json + 全部音频文件都在则跳过）
+    _report(25, "合成旁白语音")
     result_path = os.path.join(work_dir, "result.json")
-    with open(result_path, "w", encoding="utf-8") as f:
-        json.dump(result, f, ensure_ascii=False, indent=2)
+    result: dict[str, Any] | None = _load_cached_tts(result_path, work_dir) if checkpoint.get("tts_done") else None
+    if result is None:
+        result = await _synthesize_narration(request, work_dir, voice)
+        if result.get("error"):
+            return result
+        with open(result_path, "w", encoding="utf-8") as f:
+            json.dump(result, f, ensure_ascii=False, indent=2)
+        _save_ckpt(save_checkpoint, {"step": "tts", "resultPath": result_path, "tts_done": True}, "旁白音频已合成")
 
-    # 4. render (失败时按校验错误自动修复脚本并重试一次)
+    # 3. render (失败时按校验错误自动修复脚本并重试一次)
+    _report(55, "渲染白板视频")
     video_name = f"{run_id}.mp4"
     video_path = os.path.join(work_dir, video_name)
 
@@ -432,33 +540,39 @@ async def _render(run_id: str, work_dir: str, script_path: str, voice: str, repa
             timeout=600,
         )
 
-    code, out, err = await _do_render()
-    if (code != 0 or not os.path.isfile(video_path)) and repair_ctx:
-        fix_msg = ((err or out) or "").strip()
-        if fix_msg and ("warning" in fix_msg.lower() or "error" in fix_msg.lower()):
-            fixed = await _repair_script(
-                script_path, fix_msg, repair_ctx["topic"], repair_ctx["language"], repair_ctx.get("style", "")
-            )
-            if fixed is not None:
-                # 脚本变了要重新导出 narration 与 TTS
-                request_path = os.path.join(work_dir, "request.json")
-                code2, out2, err2 = await _run_npx_async(
-                    ["narration", "export", script_path, "-o", request_path], work_dir, timeout=120
+    if checkpoint.get("render_done") and os.path.isfile(video_path):
+        code, out, err = 0, "", ""
+    else:
+        code, out, err = await _do_render()
+        if (code != 0 or not os.path.isfile(video_path)) and repair_ctx:
+            fix_msg = ((err or out) or "").strip()
+            if fix_msg and ("warning" in fix_msg.lower() or "error" in fix_msg.lower()):
+                fixed = await _repair_script(
+                    script_path, fix_msg, repair_ctx["topic"], repair_ctx["language"], repair_ctx.get("style", "")
                 )
-                if code2 == 0:
-                    with open(request_path, "r", encoding="utf-8") as f:
-                        request = json.load(f)
-                    result = await _synthesize_narration(request, work_dir, voice)
-                    if not result.get("error"):
-                        result_path = os.path.join(work_dir, "result.json")
-                        with open(result_path, "w", encoding="utf-8") as f:
-                            json.dump(result, f, ensure_ascii=False, indent=2)
-                code, out, err = await _do_render()
-    if code != 0 or not os.path.isfile(video_path):
-        return {
-            "error": f"render 失败: {(err or out).strip()[:300]}",
-            "script": script_path,
-        }
+                if fixed is not None:
+                    # 脚本变了要重新导出 narration 与 TTS，并刷新对应检查点
+                    request_path = os.path.join(work_dir, "request.json")
+                    code2, out2, err2 = await _run_npx_async(
+                        ["narration", "export", script_path, "-o", request_path], work_dir, timeout=120
+                    )
+                    if code2 == 0:
+                        _save_ckpt(save_checkpoint, {"step": "narration", "requestPath": request_path, "narration_done": True}, "旁白脚本已重新导出")
+                        with open(request_path, "r", encoding="utf-8") as f:
+                            request = json.load(f)
+                        result = await _synthesize_narration(request, work_dir, voice)
+                        if not result.get("error"):
+                            result_path = os.path.join(work_dir, "result.json")
+                            with open(result_path, "w", encoding="utf-8") as f:
+                                json.dump(result, f, ensure_ascii=False, indent=2)
+                            _save_ckpt(save_checkpoint, {"step": "tts", "resultPath": result_path, "tts_done": True}, "旁白音频已重新合成")
+                    code, out, err = await _do_render()
+        if code != 0 or not os.path.isfile(video_path):
+            return {
+                "error": f"render 失败: {(err or out).strip()[:300]}",
+                "script": script_path,
+            }
+        _save_ckpt(save_checkpoint, {"step": "render", "videoPath": video_path, "render_done": True}, "画面渲染完成")
 
     duration_s = round(time.time() - start, 1)
     try:
@@ -466,6 +580,7 @@ async def _render(run_id: str, work_dir: str, script_path: str, voice: str, repa
             step_count = len((json.load(f).get("steps") or []))
     except Exception:
         step_count = 0
+    _report(90, "整理视频结果")
     return {
         "stage": "done",
         "video": f"/api/video/drawcast/{run_id}/{video_name}",
@@ -475,10 +590,73 @@ async def _render(run_id: str, work_dir: str, script_path: str, voice: str, repa
     }
 
 
+def _load_lesson_meta(work_dir: str) -> dict[str, str]:
+    """读取预览阶段保存的生成参数（旧目录可能没有，返回空字典）。"""
+    try:
+        with open(os.path.join(work_dir, "lesson.meta.json"), "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return {k: str(data.get(k, "")) for k in ("topic", "language", "style")} if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+async def _run_task_via_worker(
+    kind: str,
+    title: str,
+    payload: dict[str, Any],
+    fallback: Any,
+    timeout_env: str = "DRAWCAST_TASK_TIMEOUT",
+    default_timeout: float = 900,
+) -> dict[str, Any]:
+    """把阶段任务交给持久化队列，由独立 Worker 进程执行并轮询结果。
+
+    - API 进程重启/热重载不会中断执行（状态、进度、检查点都在 SQLite 里）；
+    - 任务默认允许重试（DRAWCAST_TASK_MAX_ATTEMPTS，默认 3），重试时 Worker 从
+      checkpoint_data 断点续跑，跳过已完成的脚本生成 / TTS / 渲染步骤；
+    - 若没有存活 Worker（例如禁用了自动拉起且未手动启动 worker.py），退回进程内执行，
+      保持原有可用性，只是不再具备跨重启能力。
+    """
+    import broker
+    import task_queue
+
+    max_attempts = int(os.getenv("DRAWCAST_TASK_MAX_ATTEMPTS", "3"))
+    task_id = await broker.enqueue_task(kind, title, payload, max_attempts=max_attempts)
+
+    # 给自动拉起的 Worker 一点上线时间；仍然没有存活 Worker 则本地兜底
+    wait_worker = float(os.getenv("TASK_WORKER_WAIT_SECONDS", "5"))
+    if not task_queue.live_workers():
+        deadline_worker = time.time() + wait_worker
+        while time.time() < deadline_worker and not task_queue.live_workers():
+            await asyncio.sleep(0.2)
+        if not task_queue.live_workers():
+            if task_queue.cancel_if_pending(task_id):
+                return await fallback()
+            # 任务已被 Worker 领取，继续按队列结果等待
+
+    timeout = float(os.getenv(timeout_env, str(default_timeout)))
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        task = task_queue.get_task(task_id, include_events=False)
+        if task is None:
+            return {"error": "后台任务记录丢失", "taskId": task_id}
+        status = task["status"]
+        if status == task_queue.STATUS_COMPLETED:
+            result = task.get("result")
+            return result if isinstance(result, dict) else {"stage": "done", "taskId": task_id, "raw": result}
+        if status == task_queue.STATUS_CANCELLED:
+            return {"error": "视频生成任务已取消", "taskId": task_id}
+        if status == task_queue.STATUS_FAILED:
+            return {"error": task.get("error") or "视频生成失败", "taskId": task_id}
+        await asyncio.sleep(0.5)
+    task_queue.cancel(task_id)
+    return {"error": f"等待视频生成超时（任务仍在后台执行，taskId={task_id}）", "taskId": task_id}
+
+
 async def execute(args: dict[str, Any], context: dict[str, Any]) -> dict[str, Any]:
     """两阶段执行:
-    - 首次调用 (无 scriptPath): 生成脚本 + snapshot 布局预览, 等人确认
-    - 带 scriptPath 再次调用: narration → TTS → render 出 MP4
+    - 首次调用 (无 scriptPath): 生成脚本 + snapshot 布局预览, 等人确认（drawcast:prepare）
+    - 带 scriptPath 再次调用: narration → TTS → render 出 MP4（drawcast:render）
+    两个阶段都交给独立 Worker 执行，支持检查点续跑与协作式取消。
     """
     script_path = str(args.get("scriptPath", "")).strip()
     if script_path and os.path.isfile(script_path):
@@ -486,8 +664,19 @@ async def execute(args: dict[str, Any], context: dict[str, Any]) -> dict[str, An
         work_dir = os.path.dirname(os.path.abspath(script_path))
         run_id = os.path.basename(work_dir)
         voice = str(args.get("voice", DEFAULT_VOICE)).strip() or DEFAULT_VOICE
-        repair_ctx = {"topic": topic, "language": language, "style": style}
-        return await _render(run_id, work_dir, script_path, voice, repair_ctx)
+        meta = _load_lesson_meta(work_dir)
+        repair_ctx = {
+            "topic": str(args.get("topic") or meta.get("topic") or "").strip(),
+            "language": str(args.get("language") or meta.get("language") or "zh-CN").strip(),
+            "style": str(args.get("style") or meta.get("style") or "").strip(),
+        }
+        payload = {"runId": run_id, "scriptPath": script_path, "voice": voice, **repair_ctx}
+        return await _run_task_via_worker(
+            "drawcast:render",
+            f"生成白板视频: {run_id}",
+            payload,
+            fallback=lambda: _render(run_id, work_dir, script_path, voice, repair_ctx),
+        )
 
     # 阶段一: 预览
     topic = str(args.get("topic", "")).strip()
@@ -495,7 +684,14 @@ async def execute(args: dict[str, Any], context: dict[str, Any]) -> dict[str, An
     style = str(args.get("style", "")).strip()
     if not topic:
         return {"error": "topic 不能为空"}
-    return await _prepare(topic, language, style)
+    run_id = uuid.uuid4().hex[:8]
+    payload = {"runId": run_id, "topic": topic, "language": language, "style": style}
+    return await _run_task_via_worker(
+        "drawcast:prepare",
+        f"生成白板视频脚本: {topic[:40]}",
+        payload,
+        fallback=lambda: _prepare(topic, language, style, run_id=run_id),
+    )
 
 
 def register():

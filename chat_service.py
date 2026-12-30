@@ -1,6 +1,7 @@
 """聊天服务"""
 
 import json
+import re
 from typing import Any, AsyncIterator
 
 from chat_session import create_chat_session
@@ -15,10 +16,33 @@ from thread_state import (
 )
 
 
+_URL_PATTERN = re.compile(r"(https?://|www\.|github\.com/)", re.IGNORECASE)
+_FILE_PATTERN = re.compile(r"[\w\-.]+\.(?:md|txt|pdf|docx?|xlsx?|pptx?|json|ya?ml|csv|log|py|tsx?|js)\b", re.IGNORECASE)
+
+
+def _needs_reader(user_message: str) -> bool:
+    """消息是否明显需要网页浏览或文件读取能力。"""
+    if _URL_PATTERN.search(user_message):
+        return True
+    # 本地文件名（排除 docs:// 这类应用内伪 URI）
+    if "://" not in user_message and _FILE_PATTERN.search(user_message):
+        return True
+    lower = user_message.lower()
+    return any(k in lower for k in ("链接", "网址", "网页", "网站", "浏览", "讲什么", "仓库", "readme", "repo", "url"))
+
+
 def resolve_skill(explicit_skill: str | None, user_message: str) -> str:
-    """根据用户消息自动检测技能"""
-    if explicit_skill:
-        return explicit_skill
+    """根据用户消息自动检测技能。
+
+    explicit_skill 支持 utility-skill / reader-skill / auto（或空）；
+    auto 时完全按消息内容判断。即使显式指定 utility-skill，消息里明显包含
+    链接或文件时仍自动升级为 reader-skill，避免只能用天气/定位等工具答非所问。
+    """
+    explicit = (explicit_skill or "").strip().lower()
+    if explicit not in ("utility-skill", "reader-skill"):
+        explicit = ""  # "auto"、空值或未知技能都按自动识别处理
+    if explicit == "reader-skill":
+        return explicit
 
     utility_keywords = ["计算", "时间", "日期", "换算", "convert", "datetime",
                         "calculator", "math", "unit", "天气", "weather", "city"]
@@ -27,8 +51,14 @@ def resolve_skill(explicit_skill: str | None, user_message: str) -> str:
     lower_msg = user_message.lower()
     utility_matches = sum(1 for k in utility_keywords if k in lower_msg)
     reader_matches = sum(1 for k in reader_keywords if k in lower_msg)
+    needs_reader = _needs_reader(user_message)
 
-    if reader_matches > utility_matches or reader_matches > 0:
+    if explicit:
+        if needs_reader:
+            return "reader-skill"
+        return explicit
+
+    if needs_reader or reader_matches > utility_matches or reader_matches > 0:
         return "reader-skill"
     return "utility-skill"
 

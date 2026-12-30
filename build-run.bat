@@ -121,10 +121,13 @@ for %%F in ("static\dist\assets\*.js") do set "BUNDLE=%%~nxF"
 echo       构建完成，产物: %BUNDLE%
 echo.
 
-REM ---------- 4. 启动服务 ----------
+REM ---------- 4. 启动服务 + 独立后台 Worker ----------
 echo [4/4] 启动服务: http://localhost:8000   （按 Ctrl+C 停止）
+echo       并行启动独立 Worker 进程（后台长任务：白板视频渲染 / Harness 任务）
 echo       浏览器将在 4 秒后自动打开
 echo.
+REM 独立 Worker：与 API 进程隔离，API 重启/热重载不会中断正在执行的长任务
+start "后台 Worker" /min "%PY%" worker.py
 start "" cmd /c "timeout /t 4 >nul & start http://localhost:8000"
 "%PY%" app.py
 

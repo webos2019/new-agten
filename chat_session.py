@@ -7,6 +7,7 @@ from tool_registry import tool_registry
 from tool_runtime import tool_runtime
 from deepseek import chat_completion, get_model
 from viz_prompt import with_viz_instruction
+import prompt_store
 
 
 class ChatSession:
@@ -28,7 +29,8 @@ class ChatSession:
         return self._skill_id
 
     def get_system_prompt(self) -> str:
-        return with_viz_instruction(self._skill.system_prompt)
+        base = prompt_store.compose_system_prompt(self._skill_id, self._skill.system_prompt)
+        return with_viz_instruction(base)
 
     def get_tool_specs(self) -> list[dict[str, Any]]:
         return tool_registry.get_openai_tool_specs(self._skill.tool_names)

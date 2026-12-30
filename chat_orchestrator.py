@@ -466,9 +466,13 @@ async def _generate_summary_answer(
         {
             "role": "user",
             "content": (
-                f"用户问：{last_user_content}\n\n"
+                f"用户问题：{last_user_content}\n\n"
                 f"工具调用结果：\n{tool_result_text}\n\n"
-                f"请根据工具结果用自然语言总结回答用户。{output_instruction}"
+                "请基于工具结果用自然语言回答用户问题。要求：\n"
+                "1. 只使用工具结果里的信息，不要编造。\n"
+                "2. 如果工具结果与问题无关、报错或没有提供所需信息，直接说明没有获取到与问题相关的信息，并给出下一步建议。\n"
+                "3. 直接回答，不要复述本段指令或“根据工具结果”之类的措辞。"
+                f"{output_instruction}"
             ),
         },
     ]

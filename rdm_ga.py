@@ -32,6 +32,7 @@ from __future__ import annotations
 import argparse
 import copy
 import json
+import os
 import random
 import re
 import sys
@@ -417,7 +418,7 @@ def check_args(case: dict[str, Any], decision: rdm.Decision) -> bool:
     """工具题额外校验参数，防止「选对工具、抽错参数」蒙混过关。"""
     spec = case.get("check")
     if not spec:
-        return True
+        return not case.get("check_required", False)
     args = decision.args or {}
 
     if spec["kind"] == "calc":
@@ -617,11 +618,81 @@ def tournament(pop: list[tuple[float, Genome]], k: int, rng: random.Random) -> G
 # ─── 主流程 ──────────────────────────────────────────────
 
 
+def export_best_overlay(result: dict[str, Any], out_path: Path | str = OUT_DIR / "latest-best.json") -> Path:
+    best = result.get("best") or {}
+    genome = best.get("genome") or {}
+    baseline = result.get("baseline") or {}
+    metrics = {
+        "train_acc": float(best.get("train", 0.0)),
+        "holdout_acc": float(best.get("holdout", 0.0)),
+        "baseline_holdout_acc": float(baseline.get("holdout", 0.0)),
+        "holdout_gain": float(best.get("holdout", 0.0)) - float(baseline.get("holdout", 0.0)),
+        "saturated": bool((result.get("saturation") or {}).get("saturated", False)),
+        "false_positives": int(best.get("falsePositives", 0)),
+        "baseline_false_positives": int(baseline.get("falsePositives", 0)),
+    }
+    payload = {
+        "schema": "rdm-overlay-candidate-v1",
+        "threshold": genome.get("threshold", best.get("threshold")),
+        "weights": genome.get("weights", {}),
+        "disabled_keywords": genome.get("disabled", {}),
+        "added_patterns": genome.get("added", {}),
+        "metrics": metrics,
+        "ga_result": result,
+    }
+    path = Path(out_path)
+    if not path.is_absolute():
+        path = ROOT / path
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    return path
+
+
+def load_cases() -> list[dict[str, Any]]:
+    """Load built-in and user-recorded boundary cases, deduplicated by id."""
+    cases = list(CASES)
+    custom_path = OUT_DIR / "custom_cases.json"
+    if custom_path.is_file():
+        try:
+            custom = json.loads(custom_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ValueError(f"GA 自定义评估集读取失败：{exc}") from exc
+        if not isinstance(custom, list):
+            raise ValueError("GA 自定义评估集必须是 JSON 数组")
+        seen_ids = {str(case.get("id", "")) for case in cases}
+        for index, case in enumerate(custom):
+            if not isinstance(case, dict) or not isinstance(case.get("text"), str) or not case["text"].strip():
+                raise ValueError(f"GA 自定义评估集第 {index + 1} 条缺少有效 text")
+            if case.get("expect") not in {"calculator", "unit_convert", "get_weather", "datetime", "get_location", "refuse", "clarify", "direct", "__llm__"}:
+                raise ValueError(f"GA 自定义评估集第 {index + 1} 条 expect 无效")
+            if case.get("split") not in {"train", "holdout"}:
+                raise ValueError(f"GA 自定义评估集第 {index + 1} 条 split 无效")
+            case_id = str(case.get("id") or f"custom-{index + 1}")
+            if case_id in seen_ids:
+                continue
+            item = {**case, "id": case_id, "text": case["text"].strip()}
+            if item.get("check_required") and not item.get("check"):
+                item["check"] = {"kind": "missing_required"}
+            check = item.get("check")
+            if check is not None:
+                if not isinstance(check, dict) or check.get("kind") not in {"calc", "unit", "weather"}:
+                    raise ValueError(f"GA 自定义评估集第 {index + 1} 条 check 格式无效")
+                required = {"calc": {"expr"}, "unit": {"from", "to"}, "weather": {"city"}}[check["kind"]]
+                if not required.issubset(check) or not all(isinstance(check[key], str) and check[key].strip() for key in required):
+                    raise ValueError(f"GA 自定义评估集第 {index + 1} 条 check 缺少有效参数")
+            if item["expect"] in {"calculator", "unit_convert", "get_weather"} and not check:
+                raise ValueError(f"GA 自定义评估集第 {index + 1} 条工具题缺少 check")
+            cases.append(item)
+            seen_ids.add(case_id)
+    return cases
+
+
 def run(pop_size: int, generations: int, seed: int, elite: int = 2,
         lock_threshold: bool = False, allow_patterns: bool = True) -> dict[str, Any]:
     rng = random.Random(seed)
-    train = [c for c in CASES if c["split"] == "train"]
-    holdout = [c for c in CASES if c["split"] == "holdout"]
+    cases = load_cases()
+    train = [c for c in cases if c["split"] == "train"]
+    holdout = [c for c in cases if c["split"] == "holdout"]
 
     base = base_genome()
     base_score, base_detail = evaluate(base, train)
@@ -762,7 +833,7 @@ def review_patterns(g: Genome) -> list[dict[str, Any]]:
       - 只命中一道题 → 大概率是在背题，不是学到一般化说法。
     """
     rows: list[dict[str, Any]] = []
-    universe = [(c["text"], c["id"], c["expect"]) for c in CASES]
+    universe = [(c["text"], c["id"], c["expect"]) for c in load_cases()]
     universe += [(p["text"], f"未见:{p['text']}", p["expect"]) for p in PROBES]
     for key, pat in added_patterns(g):
         try:
@@ -1016,13 +1087,25 @@ def render_report(r: dict[str, Any]) -> str:
     lines += [
         f"- 评估集 {cfg['train'] + cfg['holdout']} 题、holdout 只有 {cfg['holdout']} 题，样本量不足以证明泛化。",
         "  本报告只用于判断「方向对不对」，上线前必须拿真实请求回放再验一次。",
-        "- 本脚本**不会**改写 `rdm.py`。要采用结论，得人工把权重/关键词/正则改回去，再跑 `rdm_demo.py` 和 `rdm_billing.py` 回归。",
+        "- 本脚本只负责评估。要安全应用结果，使用 `python rdm_improve.py evaluate --auto-promote`，通过门禁后由 RDM 配置仓库原子晋升。",
         "- 保守版：加 `--lock-threshold` 把阈值钉在基线值，只能调权重和删词。"
         "若保守版提升有限而放开阈值提升明显，说明真正的收益来自「多接管」而不是「判得更准」，"
         "这时的提升本质上是拿误判率换接管率。",
         f"- 唯一评估的个体 {r['evaluated']} 个（缓存去重后）。",
     ]
     return "\n".join(lines)
+
+
+def rollback_config(version: int | None = None) -> dict[str, Any]:
+    """Compatibility wrapper for the dedicated RDM version store."""
+    import rdm_store
+    return rdm_store.rollback(version)
+
+
+def promote_result(result: dict[str, Any]) -> dict[str, Any]:
+    """Compatibility wrapper; promotion policy lives in rdm_improve.py."""
+    import rdm_improve
+    return rdm_improve.promote_result(result)
 
 
 def main() -> None:
@@ -1034,8 +1117,22 @@ def main() -> None:
                    help="把置信阈值钉在基线值，只进化权重与关键词（保守模式）")
     p.add_argument("--no-add-patterns", action="store_true",
                    help="禁用「加正则」变异，回到只减不加的旧搜索空间，用于对照")
+    p.add_argument("--promote", action="store_true", help="通过回归门禁后原子晋升为线上 RDM 配置")
+    p.add_argument("--rollback", type=int, nargs="?", const=-1, help="回滚到最近版本，或指定版本号")
     p.add_argument("--json", action="store_true")
     args = p.parse_args()
+    if args.rollback is not None:
+        result = rollback_config(None if args.rollback == -1 else args.rollback)
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return
+
+    if args.promote:
+        import rdm_improve
+        result = rdm_improve.run_ga(args.pop, args.gen, args.seed, args.lock_threshold, not args.no_add_patterns)
+        promotion = rdm_improve.promote_result(result)
+        result["promotion"] = promotion
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return
 
     t0 = time.perf_counter()
     result = run(args.pop, args.gen, args.seed, lock_threshold=args.lock_threshold,
@@ -1043,6 +1140,8 @@ def main() -> None:
     elapsed = round(time.perf_counter() - t0, 2)
 
     if args.json:
+        OUT_DIR.mkdir(parents=True, exist_ok=True)
+        export_best_overlay(result)
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return
 
@@ -1052,6 +1151,7 @@ def main() -> None:
     (OUT_DIR / f"{stamp}.json").write_text(
         json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
     (OUT_DIR / "latest-report.md").write_text(report, encoding="utf-8")
+    export_best_overlay(result)
 
     b, n = result["baseline"], result["best"]
     print("=" * 70)

@@ -53,7 +53,8 @@ def register_all_tools():
         description="提供本地文件读取、网页浏览等信息获取能力",
         system_prompt=(
             "你是一个信息读取助手，擅长读取本地文件和浏览网页。"
-            "对于需要查看文件内容或获取实时信息的请求，请使用相应工具。"
+            "遇到 http/https 链接或网址时，必须先使用 web_browse 工具抓取网页内容再回答；"
+            "对于需要查看本地文件内容的请求，请使用相应工具。"
         ),
         tool_names=["local-text-read", "list_files", "web_browse", "get_weather", "get_location"],
         output_policy="detailed-explanation",

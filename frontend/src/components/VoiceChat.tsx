@@ -173,6 +173,7 @@ const VoiceChat: React.FC<VoiceChatProps> = ({ sessionId }) => {
     const [autoSpeak, setAutoSpeak] = useState(true)
     const [voices, setVoices] = useState<VoiceOption[]>([])
     const [ttsError, setTtsError] = useState<string | null>(null)
+    const [recognitionError, setRecognitionError] = useState<string | null>(null)
     const lastSpokenTextRef = useRef<string>('')
 
     // ── 使用与主聊天页面统一的 sessionId ──
@@ -282,6 +283,15 @@ const VoiceChat: React.FC<VoiceChatProps> = ({ sessionId }) => {
 
             rec.onerror = (e: any) => {
                 console.error('Speech recognition error:', e.error)
+                const messages: Record<string, string> = {
+                    'not-allowed': '麦克风权限未开启，请在浏览器地址栏允许麦克风访问后重试。',
+                    'service-not-allowed': '浏览器语音识别服务不可用，请检查浏览器设置或网络连接。',
+                    'audio-capture': '未检测到可用麦克风，请检查设备连接和系统权限。',
+                    'no-speech': '没有检测到语音，请靠近麦克风后再试。',
+                    'network': '语音识别网络连接失败，请检查网络后重试。',
+                    'aborted': '',
+                }
+                setRecognitionError(messages[e.error] ?? `语音识别失败（${e.error || '未知错误'}），请重试。`)
                 setListening(false)
             }
 
@@ -600,11 +610,18 @@ const VoiceChat: React.FC<VoiceChatProps> = ({ sessionId }) => {
                 setSpeaking(false)
             }
             setInterimText('')
+            setRecognitionError(null)
             try {
-                recognitionRef.current?.start()
+                if (!recognitionRef.current) {
+                    setRecognitionError('当前浏览器没有可用的语音识别服务，请改用下方文字输入。')
+                    return
+                }
+                recognitionRef.current.start()
                 setListening(true)
             } catch (e) {
                 console.error('Failed to start recognition:', e)
+                setRecognitionError(`无法启动语音识别：${(e as Error).message || '请检查麦克风权限后重试。'}`)
+                setListening(false)
             }
         }
     }, [listening])
@@ -874,6 +891,17 @@ const VoiceChat: React.FC<VoiceChatProps> = ({ sessionId }) => {
                   </button>
                 </div>
             </div>
+
+            {/* ─── 语音识别错误提示 ─── */}
+            {recognitionError && (
+                <div className="voicechat-tts-error" role="alert">
+                    <span className="voicechat-tts-error-icon">⚠️</span>
+                    <span className="voicechat-tts-error-text">{recognitionError}</span>
+                    <button className="voicechat-tts-dismiss-btn" onClick={() => setRecognitionError(null)} title="关闭">
+                        ✕
+                    </button>
+                </div>
+            )}
 
             {/* ─── TTS 错误提示 ─── */}
             {ttsError && (

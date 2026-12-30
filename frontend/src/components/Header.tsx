@@ -1,6 +1,6 @@
 import React from 'react'
 
-export type View = 'chat' | 'trace' | 'kb' | 'kbqa' | 'voice' | 'rageval'
+export type View = 'chat' | 'trace' | 'kb' | 'kbqa' | 'voice' | 'rageval' | 'harness'
 
 interface Props {
     mode: string
@@ -18,6 +18,7 @@ const VIEW_TABS: { id: View; label: string; hint: string }[] = [
     { id: 'kbqa', label: '库问答', hint: '知识库问答 · 只答库内内容' },
     { id: 'voice', label: '语音', hint: '实时语音识别 + TTS 合成' },
     { id: 'rageval', label: 'RAG评估', hint: 'RAG 三元组评估 · 检索/忠实度/答案相关性' },
+    { id: 'harness', label: 'Harness', hint: '事件合并、优先级调度与模型调用预算' },
 ]
 
 type ThemePref = 'auto' | 'light' | 'dark'
@@ -72,6 +73,46 @@ const Header: React.FC<Props> = ({ mode, onSetMode, hasMessages, onRegenerate, v
         ? '日间模式（固定），点击切换'
         : '夜间模式（固定），点击切换'
 
+    /* ── 模型切换 ── */
+    const [modelCfg, setModelCfg] = React.useState<{ active: string; model: string } | null>(null)
+    const [modelOpen, setModelOpen] = React.useState(false)
+    const [switching, setSwitching] = React.useState(false)
+
+    React.useEffect(() => {
+        fetch('/api/model')
+            .then(r => r.json())
+            .then(d => setModelCfg({ active: d.active, model: d.model }))
+            .catch(() => { /* 查询失败不阻塞界面 */ })
+    }, [])
+
+    const switchModel = async (provider: string) => {
+        setModelOpen(false)
+        setSwitching(true)
+        try {
+            const res = await fetch('/api/model', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ provider }),
+            })
+            const data = await res.json()
+            if (data.ok) {
+                setModelCfg({ active: provider, model: data.model })
+            } else {
+                alert(data.error || '切换失败')
+            }
+        } catch {
+            alert('切换失败：无法连接服务')
+        } finally {
+            setSwitching(false)
+        }
+    }
+
+    const modelLabel = switching
+        ? '切换中…'
+        : modelCfg
+            ? (modelCfg.active === 'local' ? '本地模型' : modelCfg.active === 'cloud' ? '云端模型' : modelCfg.model)
+            : '模型'
+
     const subtitle = view === 'trace'
         ? '推理链路 · Agent 思考与执行轨迹可视化'
         : view === 'kb'
@@ -82,7 +123,9 @@ const Header: React.FC<Props> = ({ mode, onSetMode, hasMessages, onRegenerate, v
         ? '语音聊天 · 实时识别 + TTS 合成'
         : view === 'rageval'
         ? 'RAG 评估 · LLM-as-judge 三维评分（上下文相关性 / 忠实度 / 答案相关性）'
-        : mode === 'utility-skill' ? '实用工具模式' : '文件与天气模式'
+        : view === 'harness'
+        ? 'Agent Harness · 事件接入、合并调度与成本控制'
+        : mode === 'auto' ? '自动模式 · 按消息内容选择工具' : mode === 'utility-skill' ? '实用工具模式' : '文件与天气模式'
     return (
         <header className="header flex shrink-0 items-center justify-between px-3 py-2 relative z-10 sm:px-4 sm:py-3">
             <div className="flex shrink-0 items-center gap-2 sm:gap-3">
@@ -93,6 +136,35 @@ const Header: React.FC<Props> = ({ mode, onSetMode, hasMessages, onRegenerate, v
                 </div>
             </div>
             <div className="header-toolbar relative z-10 flex shrink-0 items-center gap-1.5 sm:gap-2">
+                {/* 模型切换 */}
+                <div className="model-switch relative">
+                    <button
+                        className="action-btn flex items-center gap-1 rounded-md px-2.5 py-1.5 text-xs"
+                        onClick={() => setModelOpen(o => !o)}
+                        disabled={switching}
+                        title="点击切换模型后端（本地 / 云端），切换后立即生效"
+                    >
+                        <svg className="h-3.5 w-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 3v2M15 3v2M9 19v2M15 19v2M3 9h2M3 15h2M19 9h2M19 15h2M7 7h10v10H7zM7 12h10" /></svg>
+                        <span className="hidden sm:inline max-w-[7rem] truncate">{modelLabel}</span>
+                        <svg className={`h-3 w-3 transition-transform ${modelOpen ? 'rotate-180' : ''}`} fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 9l-7 7-7-7" /></svg>
+                    </button>
+                    {modelOpen && (
+                        <div className="model-switch-menu">
+                            <button
+                                className={`model-switch-item ${modelCfg?.active === 'local' ? 'active' : ''}`}
+                                onClick={() => switchModel('local')}
+                            >
+                                <span>🖥️ 本地 MiniCPM5-2B</span>
+                            </button>
+                            <button
+                                className={`model-switch-item ${modelCfg?.active === 'cloud' ? 'active' : ''}`}
+                                onClick={() => switchModel('cloud')}
+                            >
+                                <span>☁️ 云端 sensenova-6.8</span>
+                            </button>
+                        </div>
+                    )}
+                </div>
                 {/* 视图切换 */}
                 <div className="mode-selector flex shrink-0 overflow-hidden rounded-md">
                     {VIEW_TABS.map(tab => (
@@ -107,12 +179,19 @@ const Header: React.FC<Props> = ({ mode, onSetMode, hasMessages, onRegenerate, v
                 {view === 'chat' && (
                     <div className="mode-selector flex shrink-0 overflow-hidden rounded-md">
                         <button
+                            className={`mode-btn px-2.5 py-1.5 text-xs sm:px-3 ${mode === 'auto' ? 'active' : ''}`}
+                            onClick={() => onSetMode('auto')}
+                            title="按消息内容自动选择工具：链接/文件走文件模式，计算/天气等走工具模式"
+                        >自动</button>
+                        <button
                             className={`mode-btn px-2.5 py-1.5 text-xs sm:px-3 ${mode === 'utility-skill' ? 'active' : ''}`}
                             onClick={() => onSetMode('utility-skill')}
+                            title="固定使用实用工具模式（计算、时间、换算、天气、定位）"
                         >工具</button>
                         <button
                             className={`mode-btn px-3 py-1.5 text-xs ${mode === 'reader-skill' ? 'active' : ''}`}
                             onClick={() => onSetMode('reader-skill')}
+                            title="固定使用文件与网页读取模式"
                         >文件</button>
                     </div>
                 )}

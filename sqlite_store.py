@@ -122,7 +122,7 @@ class SQLitePersistence:
     def __init__(self, db_path: str):
         self._db_path = db_path
         self._conn: sqlite3.Connection | None = None
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._initialized = False
 
         if not db_path:
@@ -137,11 +137,12 @@ class SQLitePersistence:
             self._conn = sqlite3.connect(
                 db_path,
                 check_same_thread=False,
-                timeout=10.0,  # 10 秒等待锁
+                timeout=5.0,
             )
 
             # 启用 WAL 模式 (关键: 并发读不阻塞写)
             self._conn.execute("PRAGMA journal_mode=WAL")
+            self._conn.execute("PRAGMA busy_timeout=5000")
             # 正常同步级别 (平衡安全性和性能)
             self._conn.execute("PRAGMA synchronous=NORMAL")
             # 外键约束
@@ -215,11 +216,12 @@ class SQLitePersistence:
         if not self.is_enabled:
             return None
         try:
-            rows = self._conn.execute(
-                """SELECT summary, pinned_decisions, last_compacted_at, messages_count_at_last_compact
-                   FROM thread_states WHERE thread_id = ?""",
-                [thread_id],
-            ).fetchall()
+            with self._lock:
+                rows = self._conn.execute(
+                    """SELECT summary, pinned_decisions, last_compacted_at, messages_count_at_last_compact
+                       FROM thread_states WHERE thread_id = ?""",
+                    [thread_id],
+                ).fetchall()
             if not rows:
                 return None
             row = rows[0]
@@ -290,11 +292,12 @@ class SQLitePersistence:
         if not self.is_enabled:
             return []
         try:
-            rows = self._conn.execute(
-                """SELECT msg_id, role, text, created_at
-                   FROM thread_messages WHERE thread_id = ? ORDER BY seq""",
-                [thread_id],
-            ).fetchall()
+            with self._lock:
+                rows = self._conn.execute(
+                    """SELECT msg_id, role, text, created_at
+                       FROM thread_messages WHERE thread_id = ? ORDER BY seq""",
+                    [thread_id],
+                ).fetchall()
             return [{"id": r[0], "role": r[1], "text": r[2], "created_at": r[3]} for r in rows]
         except Exception as e:
             print(f"[sqlite] load_thread_messages 失败: {e}")
@@ -325,11 +328,12 @@ class SQLitePersistence:
         if not self.is_enabled:
             return []
         try:
-            rows = self._conn.execute(
-                """SELECT conversation_id, thread_id, title, last_active_at, has_messages
-                   FROM conversations WHERE session_id = ? ORDER BY last_active_at DESC""",
-                [session_id],
-            ).fetchall()
+            with self._lock:
+                rows = self._conn.execute(
+                    """SELECT conversation_id, thread_id, title, last_active_at, has_messages
+                       FROM conversations WHERE session_id = ? ORDER BY last_active_at DESC""",
+                    [session_id],
+                ).fetchall()
             return [
                 {"conversation_id": r[0], "thread_id": r[1], "title": r[2],
                  "last_active_at": r[3], "has_messages": bool(r[4])}
@@ -372,10 +376,11 @@ class SQLitePersistence:
         if not self.is_enabled:
             return None
         try:
-            rows = self._conn.execute(
-                "SELECT selected_conversation_id FROM session_registries WHERE session_id = ?",
-                [session_id],
-            ).fetchall()
+            with self._lock:
+                rows = self._conn.execute(
+                    "SELECT selected_conversation_id FROM session_registries WHERE session_id = ?",
+                    [session_id],
+                ).fetchall()
             if not rows:
                 return None
             return rows[0][0] or ""
@@ -390,10 +395,11 @@ class SQLitePersistence:
             return {}
         try:
             stats = {}
-            for table in ["thread_messages", "thread_states",
-                           "conversations", "session_registries", "kb_documents"]:
-                rows = self._conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()
-                stats[table] = rows[0] if rows else 0
+            with self._lock:
+                for table in ["thread_messages", "thread_states",
+                               "conversations", "session_registries", "kb_documents"]:
+                    rows = self._conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()
+                    stats[table] = rows[0] if rows else 0
             return stats
         except Exception as e:
             print(f"[sqlite] get_stats 失败: {e}")
@@ -433,12 +439,13 @@ class SQLitePersistence:
         if not self.is_enabled:
             return []
         try:
-            rows = self._conn.execute(
-                """SELECT doc_id, title, source_type, source_path,
-                          chunk_count, char_count, created_at
-                   FROM kb_documents WHERE namespace = ? ORDER BY created_at DESC""",
-                [namespace],
-            ).fetchall()
+            with self._lock:
+                rows = self._conn.execute(
+                    """SELECT doc_id, title, source_type, source_path,
+                              chunk_count, char_count, created_at
+                       FROM kb_documents WHERE namespace = ? ORDER BY created_at DESC""",
+                    [namespace],
+                ).fetchall()
             return [
                 {"doc_id": r[0], "title": r[1], "source_type": r[2], "source_path": r[3],
                  "chunk_count": r[4], "char_count": r[5], "created_at": r[6]}
@@ -466,9 +473,10 @@ class SQLitePersistence:
         if not self.is_enabled:
             return []
         try:
-            rows = self._conn.execute(
-                "SELECT DISTINCT namespace FROM kb_documents"
-            ).fetchall()
+            with self._lock:
+                rows = self._conn.execute(
+                    "SELECT DISTINCT namespace FROM kb_documents"
+                ).fetchall()
             return [r[0] for r in rows]
         except Exception as e:
             print(f"[sqlite] list_kb_namespaces 失败: {e}")
@@ -479,9 +487,10 @@ class SQLitePersistence:
         if not self.is_enabled:
             return None
         try:
-            row = self._conn.execute(
-                "SELECT namespace FROM kb_documents WHERE doc_id = ? LIMIT 1", [doc_id],
-            ).fetchone()
+            with self._lock:
+                row = self._conn.execute(
+                    "SELECT namespace FROM kb_documents WHERE doc_id = ? LIMIT 1", [doc_id],
+                ).fetchone()
             return row[0] if row else None
         except Exception as e:
             print(f"[sqlite] find_kb_namespace_by_doc 失败: {e}")
@@ -494,10 +503,11 @@ class SQLitePersistence:
         if not self.is_enabled:
             return ""
         try:
-            row = self._conn.execute(
-                "SELECT embedding_model FROM kb_namespace_meta WHERE namespace = ?",
-                [namespace],
-            ).fetchone()
+            with self._lock:
+                row = self._conn.execute(
+                    "SELECT embedding_model FROM kb_namespace_meta WHERE namespace = ?",
+                    [namespace],
+                ).fetchone()
             return (row[0] or "") if row else ""
         except Exception as e:
             print(f"[sqlite] get_kb_namespace_meta 失败: {e}")

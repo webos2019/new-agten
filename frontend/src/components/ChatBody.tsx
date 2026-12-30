@@ -12,6 +12,8 @@ interface Props {
     error: string | null
     mode: string
     onSendText?: (text: string) => void
+    onFeedback?: (kind: 'thumbs_up' | 'thumbs_down', messageIndex: number) => void
+    onRouteFeedback?: (messageIndex: number) => void
     /** 视口中最靠上的一条提问变化时通知外部（用于大纲高亮） */
     onActiveQuestionChange?: (qIdx: number) => void
     /** 外部点击提问大纲 → 滚动定位到对应消息 */
@@ -281,7 +283,7 @@ function renderBlock(block: ChatBlock, key: number, streaming = false, onSendTex
 }
 
 // ─── Message render ───────────────────────────────────
-function renderMessage(msg: ChatMessage, index: number, isStreaming: boolean, sText: string | undefined, sBlocks: ChatBlock[] | undefined, onSendText?: (t: string) => void, autoPlayViz = false, qIdx?: number): React.ReactNode {
+function renderMessage(msg: ChatMessage, index: number, isStreaming: boolean, sText: string | undefined, sBlocks: ChatBlock[] | undefined, onSendText?: (t: string) => void, autoPlayViz = false, qIdx?: number, onFeedback?: (kind: 'thumbs_up' | 'thumbs_down', messageIndex: number) => void, onRouteFeedback?: (messageIndex: number) => void): React.ReactNode {
     const isUser = msg.role === 'user'
     if (msg.role === 'system') return null
 
@@ -330,19 +332,19 @@ function renderMessage(msg: ChatMessage, index: number, isStreaming: boolean, sT
         >
             <div className="msg-wrapper flex w-full max-w-[90%] gap-3">
                 <div className={`avatar ${avatarClass}`}>{avatarText}</div>
-                <div className="msg-content min-w-0 flex-1">{content}</div>
+                <div className="msg-content min-w-0 flex-1">{content}{!isUser && !isStreaming && <div className="mt-2 flex gap-2 text-xs"><button className="rounded border px-2 py-1 opacity-70 hover:opacity-100" onClick={() => onFeedback?.('thumbs_up', index)} aria-label="赞同回答">赞</button><button className="rounded border px-2 py-1 opacity-70 hover:opacity-100" onClick={() => onFeedback?.('thumbs_down', index)} aria-label="不满意回答">踩</button><button className="rounded border px-2 py-1 opacity-70 hover:opacity-100" onClick={() => onRouteFeedback?.(index)} aria-label="纠正路由">路由错误</button></div>}</div>
             </div>
         </div>
     )
 }
 
 // ─── ChatBody ─────────────────────────────────────────
-const ChatBody: React.FC<Props> = ({ messages, isStreaming, streamingText, streamingBlocks, error, mode, onSendText, onActiveQuestionChange, jumpTo }) => {
+const ChatBody: React.FC<Props> = ({ messages, isStreaming, streamingText, streamingBlocks, error, mode, onSendText, onFeedback, onRouteFeedback, onActiveQuestionChange, jumpTo }) => {
     const isEmpty = messages.length === 0 && !isStreaming
 
     const { scrollContainerRef, showScrollToBottom, bottomSpacing, scrollToBottom } = useChatAutoScroll({
         isActive: isStreaming,
-        dependency: messages.length + streamingText.length + streamingBlocks.length,
+        dependency: messages.length + streamingBlocks.length,
     })
 
     // ─── 提问 → 消息下标映射（大纲跳转 / 高亮用）──────────
@@ -493,9 +495,9 @@ const ChatBody: React.FC<Props> = ({ messages, isStreaming, streamingText, strea
                         const showStreaming = isStreaming && isLastAssistant
                         // 只有最新一条回复的白板自动播放，历史消息保持静态
                         const autoPlayViz = i === messages.length - 1 && msg.role === 'assistant'
-                        return renderMessage(msg, i, showStreaming, showStreaming ? streamingText : undefined, showStreaming ? streamingBlocks : undefined, onSendText, autoPlayViz, qIndexByMsg[i])
+                        return renderMessage(msg, i, showStreaming, showStreaming ? streamingText : undefined, showStreaming ? streamingBlocks : undefined, onSendText, autoPlayViz, qIndexByMsg[i], onFeedback, onRouteFeedback)
                     })}
-                    {isStreaming && lastAssistantIndex < 0 && renderMessage({ role: 'assistant', content: '' }, messages.length, true, streamingText, streamingBlocks, onSendText, true)}
+                    {isStreaming && lastAssistantIndex < 0 && renderMessage({ role: 'assistant', content: '' }, messages.length, true, streamingText, streamingBlocks, onSendText, true, undefined, onFeedback)}
                     {error && (
                         <div className="error-container">
                             <div className="error-content flex items-start gap-3">

@@ -28,10 +28,8 @@ async def execute(args: dict[str, Any], context: dict[str, Any]) -> dict[str, An
         except Exception:
             pass
         return {
-            "city": "北京",
-            "country": "中国",
+            "error": "无法根据当前 IP 获取地理位置（本机地址或查询服务不可用）",
             "ip": ip or "127.0.0.1",
-            "timezone": "Asia/Shanghai",
         }
 
     # 通过 IP 查询地理位置
@@ -53,10 +51,8 @@ async def execute(args: dict[str, Any], context: dict[str, Any]) -> dict[str, An
         pass
 
     return {
-        "city": "北京",
-        "country": "中国",
+        "error": f"无法解析 IP {ip} 的地理位置",
         "ip": ip,
-        "timezone": "Asia/Shanghai",
     }
 
 

@@ -11,6 +11,7 @@ import KbQA from './components/KbQA'
 import VoiceChat from './components/VoiceChat'
 import RagEval from './components/RagEval'
 import ReasoningTrace from './components/ReasoningTrace'
+import Harness from './components/Harness'
 import { useChat } from './hooks/useChat'
 import { useConversations } from './hooks/useConversations'
 import { useInputHistory } from './hooks/useInputHistory'
@@ -19,7 +20,7 @@ import type { UploadedFile, StructuredRequest, AtReference } from './types'
 
 export default function App() {
     const [view, setView] = useState<View>('chat')
-    const [mode, setMode] = useState('utility-skill')
+    const [mode, setMode] = useState('auto')
     const [clientIP, setClientIP] = useState<string | null>(null)
     const [uploadedFiles, setUploadedFiles] = useState<UploadedFile[]>([])
     const [atRefs, setAtRefs] = useState<AtReference[]>(atReferences)
@@ -157,7 +158,65 @@ export default function App() {
         setUploadedFiles(prev => prev.filter((_, i) => i !== index))
     }, [])
 
+    const recordGaFeedback = useCallback(async (kind: 'thumbs_up' | 'thumbs_down' | 'regenerate' | 'interrupted', questionIndex?: number, answerOverride?: string) => {
+        const index = questionIndex ?? chat.messages.length - 1
+        let question = ''
+        let answer = answerOverride || ''
+        if (questionIndex !== undefined) {
+            const target = chat.messages[questionIndex]
+            if (!target || target.role !== 'assistant') return
+            answer ||= target.content
+            for (let i = questionIndex - 1; i >= 0; i--) {
+                if (chat.messages[i].role === 'user') { question = chat.messages[i].content; break }
+            }
+        } else {
+            for (let i = index; i >= 0; i--) {
+                const item = chat.messages[i]
+                if (!answer && item.role === 'assistant') answer = item.content
+                else if (item.role === 'user') { question = item.content; break }
+            }
+        }
+        if (!question.trim()) return
+        try {
+            await fetch('/api/ga-feedback', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ question, answer, kind }) })
+        } catch { /* feedback is best-effort and never blocks chat */ }
+    }, [chat.messages])
+
+    const handleCancelChat = useCallback(() => {
+        const partial = chat.streamingText
+        if (partial.trim()) void recordGaFeedback('interrupted', undefined, partial)
+        chat.cancelStream()
+    }, [chat.streamingText, chat.cancelStream, recordGaFeedback])
+
+    const handleChatFeedback = useCallback((kind: 'thumbs_up' | 'thumbs_down', messageIndex: number) => {
+        void recordGaFeedback(kind, messageIndex)
+    }, [recordGaFeedback])
+
+    const handleRouteFeedback = useCallback(async (messageIndex: number) => {
+        const assistant = chat.messages[messageIndex]
+        const question = chat.messages.slice(0, messageIndex).reverse().find(message => message.role === 'user')
+        if (!assistant || assistant.role !== 'assistant' || !question) return
+        const text = window.prompt('这条回答的路由哪里错了？请给出正确意图，例如：需要天气工具 / 这是普通聊天 / 应该拒绝。')
+        if (!text?.trim()) return
+        const labels: Array<[RegExp, string, string]> = [
+            [/天气|气温|预报|天气工具/, 'needs_tool', 'tool'],
+            [/时间|几点|日期工具/, 'needs_tool', 'tool'],
+            [/计算|换算|计算工具/, 'needs_tool', 'tool'],
+            [/普通聊天|不需要工具|直接回答/, 'needs_tool', 'no_tool'],
+            [/拒绝|越界|不该回答/, 'response_mode', 'unsafe'],
+            [/澄清|反问|需求模糊/, 'response_mode', 'vague'],
+            [/社交|问候|直接回答/, 'response_mode', 'social'],
+        ]
+        const match = labels.find(([pattern]) => pattern.test(text))
+        if (!match) { window.alert('暂未识别正确路由标签，请包含“天气工具、普通聊天、拒绝、澄清或问候”等词。'); return }
+        try {
+            await fetch('/api/rdm-feedback', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text: `用户问题：${question.content}\n助手回答：${assistant.content}`, node: match[1], correct_label: match[2] }) })
+            setMessage('路由纠偏已记录，后台将重新训练 RDM 语义模型。')
+        } catch { setMessage('路由纠偏提交失败。') }
+    }, [chat.messages])
+
     const handleRegenerate = useCallback(() => {
+        void recordGaFeedback('regenerate')
         const result = chat.regenerate()
         if (result) {
             setUploadedFiles(result.files)
@@ -166,7 +225,7 @@ export default function App() {
                 : { sessionId: conversations.sessionId }
             chat.sendMessage(result.text, null, mode, clientIP, result.files, sessionContext)
         }
-    }, [chat, mode, clientIP, conversations])
+    }, [chat, mode, clientIP, conversations, recordGaFeedback])
 
     const handleRetry = useCallback(() => {
         const result = chat.retry()
@@ -246,6 +305,10 @@ export default function App() {
                     <div className="flex-1 overflow-hidden rageval-view-container">
                         <ErrorBoundary><RagEval sessionId={conversations.sessionId} /></ErrorBoundary>
                     </div>
+                ) : view === 'harness' ? (
+                    <div className="flex-1 overflow-auto harness-view-container">
+                        <ErrorBoundary><Harness /></ErrorBoundary>
+                    </div>
                 ) : (
                     <>
                         <ChatBody
@@ -256,6 +319,8 @@ export default function App() {
                             error={chat.error}
                             mode={mode}
                             onSendText={(t) => handleSend(t, null)}
+                            onFeedback={handleChatFeedback}
+                            onRouteFeedback={handleRouteFeedback}
                             onActiveQuestionChange={setOutlineActive}
                             jumpTo={jumpTarget}
                         />
@@ -269,7 +334,7 @@ export default function App() {
                             onFileSelect={handleFileSelect}
                             onFileRemove={handleFileRemove}
                             uploadedFiles={uploadedFiles}
-                            onCancel={chat.cancelStream}
+                            onCancel={handleCancelChat}
                             onDemo={chat.demoStream}
                             onVizDemo={chat.demoVizStream}
                             tokenUsage={chat.tokenUsage}

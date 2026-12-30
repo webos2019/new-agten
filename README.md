@@ -76,6 +76,14 @@ python app.py
 
 打开 http://localhost:8000 即可使用。
 
+### Personal Agent / Harness 原型
+
+Phase 1 多模态信号回放：统一信号 API 为 `POST /api/harness/signals`，字段含 `source`、`modality`、`event_type`、`content`、结构化 `payload`、优先级和发生时间。支持文本办公通知、PA 设备 `system` 遥测，以及音频/图像/视频硬件信号元数据；当前硬件适配通过标准合成回放模拟输入，不宣称已连接真实设备。运行 `python harness_replay.py` 可输出固定合成基准 JSON；覆盖日常低频、群聊风暴、重复通知、紧急插队、摄像头图像、眼镜视频和音频模拟信号。基线对每条到达信号单独调用处理器，不去重、不合批；默认 mock，不消耗模型预算。设置 `HARNESS_USE_LLM=1` 且运行 `python harness_replay.py --live-model` 才会逐条调用已配置模型，启动前检查每日剩余预算，不足时拒绝运行。可用 `--output data/replay-baseline.json` 保存结果。
+
+访问 `http://localhost:8000/harness`，使用个人 Wiki（人物、项目、话题、会议）和待跟进事项工作台。记忆页面可编辑、确认、搜索、删除并记录来源；事项可关联记忆、设置到期时间、完成或延后，到期后生成站内提醒。事件支持去重、等待窗口合并、优先级调度与运行记录。
+
+处理事件时，系统会结合事件优先级、文本中的紧急/截止/跟进表达和已确认记忆，做出可解释的三分类：`tell_now`（立即提醒）、`follow_up`（稍后跟进，自动创建次日事项）和 `silent`（保持安静）。每次决策会记录理由与匹配的记忆，工作台的「事件与运行」页可查看。处理还会提取人物、项目和潜在跟进事项作为“候选项”，必须由用户确认后才写入 Wiki 或正式事项，也可以直接忽略。当前决策器和候选提取是本地规则版，不消耗模型调用；模型摘要仍可通过 `HARNESS_USE_LLM=1` 开启。每日调用预算由 `HARNESS_DAILY_CALL_BUDGET` 控制，合并窗口由 `HARNESS_BATCH_WINDOW_SECONDS` 控制，数据保存在 `HARNESS_DB_PATH` 指定的 SQLite 文件中。工作台还支持后台长任务：从「后台任务」页提交任务后立即返回前台，多个任务并行运行并持续显示进度、当前步骤、停止按钮和完成结果卡片。后台任务现在写入 SQLite 持久化状态机，由独立 Worker 进程执行（见下文「后台长任务」章节），服务重启或热重载不会丢任务、不会卡死状态。该试验页为独立静态页面，不需要重新构建 React 前端。
+
 ### 前端构建（修改 frontend/src 后必做）
 
 页面由 React 构建产物 `static/dist` 提供，仓库已包含一份可直接运行的构建结果。
@@ -121,8 +129,45 @@ python prompt_ga.py --judge mock --quick
 出现该提示时说明题目没有区分度，此时的进化结果参考价值有限。
 
 产物写到 `data/prompt_evolution/runs/<时间戳>-<模式>/`，含 `config.json`、
-`history.json`、`best.json` 和可读的 `report.md`。这一版**不会自动改写线上提示词**，
-需要人工审阅后把 `report.md` 里的 prompt 贴回 `tools/__init__.py` 的 `SkillMeta.system_prompt`。
+`history.json`、`best.json` 和可读的 `report.md`。`prompt_ga.py` 只负责产出候选，
+本身不会改写线上提示词；让候选生效走下面的受控自我改进闭环，或人工审阅后把
+`report.md` 里的 prompt 贴回 `tools/__init__.py` 的 `SkillMeta.system_prompt`。
+
+## 受控自我改进闭环
+
+把「发现问题 → 生成候选 → 评估门禁 → 晋升生效 → 回滚」串成一个可审计的循环：
+
+```bash
+# 1. 线上失败案例写进评估集（发现问题）
+python self_improve.py record-failure "这个网页讲了什么 https://example.com/a" \
+  --expect-tool web_browse --note "线上答成了天气"
+
+# 2. 跑一轮完整闭环：GA 生成候选 → 门禁 → 晋升或驳回（真实判分，会调用模型）
+python self_improve.py loop --judge rule --pop 8 --gen 5
+
+# 或对已有 prompt_ga 运行结果单独做门禁并决定是否晋升
+python self_improve.py promote --run-dir latest --judge rule
+
+# 3. 线上效果变差时回滚（默认退回上一版本；--to none 停用行为偏好层，切回基础提示词）
+python self_improve.py rollback
+python self_improve.py rollback --to none
+
+# 查看当前生效版本、行为偏好层与审计记录
+python self_improve.py status
+```
+
+门禁规则（任一不通过即驳回，线上保持原版本）：
+
+1. 候选基因组只能由 `prompt_ga` 预先写好的等位基因组合而成，不能发明新说法；
+2. 回归测试全部通过：`test_skill_routing.py`、`test_agent.py --unit`、`test_rag.py --unit`；
+3. 评估集分数比当前生效版本至少高 `--min-delta`（默认 0.01），且评估无报错；
+4. `mock` 模拟分数不能作为晋升依据（演示需显式加 `--allow-mock`），真实晋升用 `rule`/`llm`。
+
+晋升后，`prompt_store.py` 会把活跃的「行为偏好层」拼接到 `utility-skill` 和 `reader-skill`
+的系统提示词后面（`chat_session.get_system_prompt()` 读取，按文件 mtime 缓存，
+独立进程晋升后无需重启即生效），基础提示词和可视化指令保持不变。版本仓库、审计历史与
+每轮闭环记录保存在 `data/self_improve/`（可用环境变量 `SELF_IMPROVE_DIR` 改位置），
+随时可以 `rollback` 退回上一版本。
 
 ## 递归决策模型 (RDM)
 
@@ -167,6 +212,29 @@ python rdm_demo.py --text "北京今天天气怎么样" --threshold 0.85 --json
 两次实测：LLM 调用 17 → 8（省 52.9%）、总 token 24925 → 14074（省 43.5%）；
 墙钟耗时一次省 5.3%、一次涨 34.0%，波动大于收益，**不要拿耗时当卖点**。
 省钱来自省掉「选工具」那轮的 prompt 和工具定义，最终回答仍由 LLM 生成。
+
+### 端侧语义层与槽位抽取
+
+规则打分之外，系统 1 叠加了一层零下载、零网络的端侧语义分类器（`rdm_semantic.py`）：
+字符 1–3 元哈希向量（512 维）+ 每个决策节点一个多分类逻辑回归，输出概率与规则分融合。
+
+- 规则命中且语义认同（S ≥ 0.50）：`R + 0.40 × S`（封顶 1.0）
+- 规则未命中或只有弱规则命中（< 0.72）时，语义单独很确定（S ≥ 0.65 且领先第二名 ≥ 0.15）：
+  `min(0.95, 0.50 + 0.55 × S)`（S ≥ 0.65 时结果恒 ≥ 0.86，可过编排层 0.85 快速路径门）
+- 语义只做加法、不压低规则分数；规则 veto 生效的分支不允许语义单独拉起；强规则命中优先
+- 模型首次使用时用内置语料 + 可选 `data/rdm_semantic/train.json` 训练，缓存到
+  `data/rdm_semantic/model.json`；`RDM_SEMANTIC=0` 可整体关闭退回纯规则
+- `rdm_ga.py` 的规则树（`make_classifier(..., semantic=False)`）不受语义影响，调参口径不变
+
+槽位抽取收拢到 `slot_extract.py`：城市地名表扩到约 250 个并支持「XX市」后缀兜底；
+数字/算式支持中文数字（一百二十三、三点五、两万）和中文运算词；单位别名统一归一。
+抽取失败仍返回空参数，由 RDM 升级给 LLM。
+
+```bash
+python rdm_semantic.py --train              # 重训语义模型
+python rdm_semantic.py --predict "沈阳今天啥天儿"
+python test_rdm_semantic.py                 # 67 项离线回归（语义层 + 槽位 + 安全边界）
+```
 
 ## RDM × 遗传算法：给系统 1 调参
 
@@ -341,6 +409,50 @@ python rdm_regress.py   # 全过退出码 0
 改 `unsafe` 规则、敏感词表或 `vetoes` 之后必须跑——`rdm_demo.py` 只有 11 条，
 `rdm_ga.py` 的评估集里一条「正当自助」都没有，两边都不会为误杀报警。
 
+## 后台长任务：持久化状态机与独立 Worker
+
+白板视频生成（drawcast：脚本生成 + edge-tts + 视频渲染）和 Harness 后台长任务此前依赖 FastAPI 进程内协程，服务重启、热重载或崩溃会让运行中的任务直接丢失、状态停在 `running` 卡死。现在改为「轻量持久化状态机 + 独立 Worker 进程」：
+
+```
+API 进程 ──enqueue──> background_tasks 表（SQLite）──UPDATE…RETURNING 抢占──> worker.py（独立进程）
+   ▲                  PENDING → RUNNING → COMPLETED / FAILED / CANCELLED
+   │                             ├─ CANCELLING（协作式取消）
+   │                             └─ 心跳超时 30s → 重置 PENDING（保留 checkpoint_data 断点续跑）
+   └──── GET /api/tasks/{id} 轮询进度 / 检查点 / 结果 ─────────────────────────┘
+```
+
+**1. 轻量化持久化任务队列**
+
+- 单机默认（`TASK_BROKER=sqlite`）：`data/tasks.sqlite3` 中的 `background_tasks` 表，无 Redis / Celery 额外部署；`claim_next()` 通过 `UPDATE background_tasks SET status='RUNNING', ... WHERE id=(SELECT id ... WHERE status='PENDING' ORDER BY created_at LIMIT 1) AND status='PENDING' RETURNING *` 原子抢占（`BEGIN IMMEDIATE` 写事务，旧 SQLite 自动回退为事务内 SELECT + 条件 UPDATE），多 Worker / 多线程不会重复执行；
+- 多机 / 高并发扩展（`TASK_BROKER=arq`）：`broker.py` 把 `task_id` 投递到 ARQ（Redis）队列，由 ARQ Worker 异步唤醒（`pip install arq redis`，配置 `TASK_REDIS_URL`）；SQLite 仍是状态、进度、检查点的唯一真源，切换 Broker 不需要改业务代码。
+
+**2. 独立 Worker 进程与故障自愈**
+
+- 进程隔离：`worker.py` 可单独运行（`python worker.py` / `--once` / `--status` / `--arq`）；`build-run.bat` 与 `start.bat` 会在启动 API 的同时并行拉起 Worker；API 启动时若检测不到存活 Worker，也会自动拉起一个 detached 进程（`TASK_WORKER_AUTOSTART=1`），它不随 API 重启/退出而消失；
+- 心跳与僵尸任务回收：Worker 执行期间每 `TASK_HEARTBEAT_SECONDS`（默认 10 秒）刷新 `heartbeat_at`；系统启动和 Worker 定时巡检调用 `recover_stale()`，把 `status='RUNNING'` 但心跳超过 `TASK_HEARTBEAT_TIMEOUT_SECONDS`（默认 30 秒）未更新的任务重置为 `PENDING` 重新调度（超过 `max_attempts` 标记 `FAILED`，`CANCELLING` 且失联的直接落为 `CANCELLED`）；
+- 检查点机制（Checkpointing）：长任务拆成原子步骤，每完成一步把中间产物路径合并写入 `checkpoint_data` JSON：
+  - 白板视频阶段一 `drawcast:prepare`：脚本生成（记录 `scriptPath`）→ 布局预览（记录 `preview`）。中断重试时若脚本文件仍有效，直接跳过 LLM 调用，不重复消耗 Token；
+  - 白板视频阶段二 `drawcast:render`：旁白导出（`requestPath`）→ TTS 音频合成（`resultPath`，校验 `result.json` 与全部音频文件存在）→ 画面渲染（`videoPath`），中断后从断点继续；
+  - Harness 任务：`harness:memory_summary` / `harness:event_digest`（复用 `harness.py` 的检索与摘要逻辑）；
+- 协作式取消：前端点击「停止」调用 `POST /api/harness/tasks/{id}/stop`（或 `POST /api/tasks/{id}/cancel`），`PENDING` 直接置 `CANCELLED`，`RUNNING` 置 `CANCELLING`；Worker 在每个步骤间隙通过 `ctx.check_cancelled()` 检查状态，抛出 `TaskCancelled` 触发清理并平稳退出为 `CANCELLED`。
+
+**接口与兼容**
+
+- `/api/harness/tasks`、`/api/harness/tasks/{id}/stop`、`/api/harness/status` 字段保持不变（内部读写 `background_tasks`，状态投影为旧字段 `queued/running/cancelling/completed/failed/cancelled`）；旧 `harness_tasks` 表里的排队/运行中任务启动时自动迁移；
+- 通用任务接口：`GET /api/tasks`、`GET /api/tasks/{id}`（含进度事件与 `checkpoint`）、`POST /api/tasks/{id}/cancel`、`GET /api/tasks/worker`（队列统计、Broker 与存活 Worker）。
+
+**运行方式**
+
+```bash
+python app.py              # 默认 TASK_WORKER_AUTOSTART=1：没有存活 Worker 时自动拉起独立 worker.py
+python worker.py           # 手动/单独部署常驻 Worker（TASK_WORKER_AUTOSTART=0 时配合使用）
+python worker.py --status  # 查看队列统计与存活 Worker
+python worker.py --once    # 只处理一个任务后退出（测试 / CI / 定时拉起）
+python worker.py --arq     # ARQ Worker 模式（TASK_BROKER=arq，需 Redis）
+```
+
+若没有存活 Worker（例如关闭了自动拉起且未手动启动），drawcast 阶段任务会退回进程内执行以保持可用，但不再具备跨重启能力。日志写入 `data/task_worker.log`。相关配置见 `.env.example` 的 `TASK_BROKER`、`TASK_DB_PATH`、`TASK_HEARTBEAT_SECONDS`、`TASK_HEARTBEAT_TIMEOUT_SECONDS`、`TASK_POLL_SECONDS`、`TASK_WORKER_AUTOSTART`、`DRAWCAST_TASK_TIMEOUT`、`DRAWCAST_TASK_MAX_ATTEMPTS`。
+
 ## 项目结构
 
 ```
@@ -359,6 +471,10 @@ newtaskpy/
   rdm_open_compare.py # 开放题对照（验证系统1不干预生成类问题）
   rdm_ga.py           # RDM 规则进化（遗传算法调权重/关键词/阈值/候选正则）
   rdm_regress.py      # 安全边界回归（该拦的拦住、不该拦的别拦）
+  task_queue.py       # 后台长任务持久化状态机（background_tasks 表 + 原子抢占/心跳/检查点/回收）
+  broker.py           # 任务 Broker 抽象（SQLite 默认 / TASK_BROKER=arq 切换 ARQ + Redis）
+  worker.py           # 独立 Worker 进程（领取并执行 harness / drawcast 长任务，支持 --once / --arq）
+  routers/tasks.py    # 通用后台任务接口 /api/tasks
   validators.py       # 输入验证
   tools/              # 工具实现
     __init__.py       # 自动注册所有工具和技能

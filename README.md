@@ -169,6 +169,19 @@ python self_improve.py status
 每轮闭环记录保存在 `data/self_improve/`（可用环境变量 `SELF_IMPROVE_DIR` 改位置），
 随时可以 `rollback` 退回上一版本。
 
+### 真实评测示例
+
+下面是在商汤 `sensenova-6.8-flash-lite` 上跑 9 条评测用例的真实结果（7/9 通过，规则总分 0.890；
+最优候选与基线同分，被门禁驳回，线上提示词保持不变；3 项真实回归测试全部通过）：
+
+![9 条真实评测用例结果](docs/images/self-improve-9cases.png)
+
+```bash
+# 真实门禁：真实模型判分 + 3 项回归测试，不加 --allow-mock
+python self_improve.py loop --judge rule --pop 2 --gen 1 --seed 42
+python self_improve.py status
+```
+
 ## 递归决策模型 (RDM)
 
 核心主张：**不必为每一个决策都调用庞大的 LLM**。把决策拆成一棵树，每层只回答一个很窄的问题，
